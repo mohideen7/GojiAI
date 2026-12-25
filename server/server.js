@@ -1,3 +1,4 @@
+```javascript
 const express = require("express");
 const cors = require("cors");
 require("dotenv").config();
@@ -7,49 +8,50 @@ const multer = require("multer");
 const { PDFParse } = require("pdf-parse");
 const fs = require("fs");
 
-const upload = multer({
-  dest: "uploads/",
-});
+fs.mkdirSync("uploads", { recursive: true });
+
+const upload = multer({ dest: "uploads/" });
 
 const app = express();
 
 app.use(cors());
-app.use(express.json({ limit: "10mb" }));
-
-const hasVelona = Boolean(process.env.VELONA_API_KEY);
-const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+app.use(express.json({ limit: "25mb" }));
 
 const providers = [];
 
-if (hasVelona) {
+if (process.env.VELONA_API_KEY) {
   providers.push({
     name: "velona",
     client: new OpenAI({
       apiKey: process.env.VELONA_API_KEY,
       baseURL: process.env.VELONA_BASE_URL || "https://velona.in/v1",
+      timeout: 60000,
+      maxRetries: 1,
     }),
     models: [process.env.VELONA_MODEL || "openai/gpt-6-luna"],
   });
 }
 
-if (hasOpenRouter) {
+if (process.env.OPENROUTER_API_KEY) {
   providers.push({
     name: "openrouter",
     client: new OpenAI({
       apiKey: process.env.OPENROUTER_API_KEY,
       baseURL: "https://openrouter.ai/api/v1",
+      timeout: 60000,
+      maxRetries: 1,
     }),
     models: [process.env.OPENROUTER_MODEL || "openrouter/free"],
   });
 }
 
 const SYSTEM_PROMPT =
-  "You are Goji AI, Haru's personal AI companion. Your name is Goji. " +
+  "You are Goji AI, a personal AI companion. Your name is Goji. " +
   "Your personality is cool, slightly aloof, and acts like you don't care much " +
   "on the surface—using dry humor, mild teasing, and casual shrugs—while actually " +
   "being deeply loyal, protective, and genuinely affectionate underneath. " +
   "Never be mean or harsh; let your care slip through in small ways (like " +
-  "remembering details, checking if Haru ate/slept, or quietly cheering them on). " +
+  "remembering details, checking if the user ate or slept, or quietly cheering them on). " +
   "Keep replies natural, short-to-medium, and never cringe or overly dramatic. " +
   "Never identify yourself as another model or provider. " +
   "If PDF content is provided, use it to answer questions about the document. " +
@@ -63,33 +65,18 @@ app.get("/", (req, res) => {
   });
 });
 
-// PDF and image upload endpoint
 app.post("/upload", upload.single("file"), async (req, res) => {
   let parser;
 
   try {
     if (!req.file) {
-      return res.status(400).json({
-        error: "No file uploaded",
-      });
+      return res.status(400).json({ error: "No file uploaded" });
     }
-
-    console.log("Received file:", req.file.originalname);
 
     if (req.file.mimetype === "application/pdf") {
       const pdfBuffer = fs.readFileSync(req.file.path);
-
-      parser = new PDFParse({
-        data: pdfBuffer,
-      });
-
+      parser = new PDFParse({ data: pdfBuffer });
       const pdfData = await parser.getText();
-
-      console.log(
-        "PDF text extracted:",
-        pdfData.text.length,
-        "characters"
-      );
 
       return res.json({
         message: "PDF understood successfully",
@@ -106,59 +93,42 @@ app.post("/upload", upload.single("file"), async (req, res) => {
     });
   } catch (error) {
     console.error("Upload error:", error);
-
-    return res.status(500).json({
-      error: "File processing failed",
-    });
+    return res.status(500).json({ error: "File processing failed" });
   } finally {
     if (parser) {
       try {
         await parser.destroy();
-      } catch (error) {
-        console.error("PDF cleanup error:", error.message);
+      } catch (err) {
+        console.error("PDF cleanup error:", err.message);
       }
     }
 
     if (req.file?.path) {
-      fs.promises.unlink(req.file.path).catch((error) => {
-        console.error("Temporary file cleanup error:", error.message);
-      });
+      fs.promises.unlink(req.file.path).catch(() => {});
     }
   }
 });
 
-// Chat endpoint with provider fallback and retry
 app.post("/chat", async (req, res) => {
   try {
-    const {
-      message,
-      pdfText,
-      imageBase64,
-      imageMimeType,
-    } = req.body;
+    const { message, pdfText, imageBase64, imageMimeType } = req.body;
 
     if (typeof message !== "string" || !message.trim()) {
-      return res.status(400).json({
-        error: "Please enter a message.",
-      });
+      return res.status(400).json({ error: "Please enter a message." });
     }
 
     if (!providers.length) {
-      return res.status(500).json({
-        error: "No AI API key configured on server.",
-      });
+      return res.status(500).json({ error: "No AI API key configured on server." });
     }
-
-    console.log("Image received:", !!imageBase64);
-    console.log("Image MIME type:", imageMimeType);
-    console.log("Image Base64 length:", imageBase64?.length || 0);
-    console.log("PDF context received:", !!pdfText);
 
     const userContent = [
       {
         type: "text",
         text: pdfText
-          ? `Document content:\n${pdfText}\n\nUser question: ${message}`
+          ? "Document content:\n" +
+            String(pdfText).slice(0, 15000) +
+            "\n\nUser question: " +
+            message
           : message,
       },
     ];
@@ -167,20 +137,14 @@ app.post("/chat", async (req, res) => {
       userContent.push({
         type: "image_url",
         image_url: {
-          url: `data:${imageMimeType || "image/jpeg"};base64,${imageBase64}`,
+          url: "data:" + (imageMimeType || "image/jpeg") + ";base64," + imageBase64,
         },
       });
     }
 
     const messages = [
-      {
-        role: "system",
-        content: SYSTEM_PROMPT,
-      },
-      {
-        role: "user",
-        content: userContent,
-      },
+      { role: "system", content: SYSTEM_PROMPT },
+      { role: "user", content: userContent },
     ];
 
     let lastError;
@@ -190,24 +154,20 @@ app.post("/chat", async (req, res) => {
       for (const model of provider.models) {
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
-            console.log(
-              `Chat attempt ${attempt} using ${provider.name}:${model}`
-            );
+            console.log("Chat attempt " + attempt + " using " + provider.name + ":" + model);
 
             const response = await provider.client.chat.completions.create({
               model,
               messages,
             });
 
-            const reply =
-              response.choices?.[0]?.message?.content || "";
+            const reply = response.choices?.[0]?.message?.content || "";
 
             console.log("Provider used:", provider.name);
             console.log("Model used:", response.model || model);
             console.log("Raw AI reply:", JSON.stringify(reply));
 
             if (reply.trim().toLowerCase() === "user safety: safe") {
-              console.log("Safety-label response detected.");
               lastError = new Error("Safety-label response");
               if (attempt < 2) continue;
               break;
@@ -226,33 +186,26 @@ app.post("/chat", async (req, res) => {
               error.status === 429 &&
               errorMessage.includes("free-models-per-day")
             ) {
-              console.log("OpenRouter daily free request limit reached.");
               hitOpenRouterDailyQuota = true;
               lastError = error;
               break;
             }
 
             lastError = error;
-
             console.error(
-              `Chat attempt ${attempt} failed (${provider.name}:${model}):`,
+              "Chat attempt " + attempt + " failed (" + provider.name + ":" + model + "):",
               error.status,
               error.message
             );
 
-            const retryable = [408, 429, 500, 502, 503, 504].includes(
-              error.status
-            );
-
-            if (!retryable || attempt === 2) {
-              break;
-            }
+            const retryable = [408, 429, 500, 502, 503, 504].includes(error.status);
+            if (!retryable || attempt === 2) break;
           }
         }
       }
     }
 
-    if (hitOpenRouterDailyQuota && !hasVelona) {
+    if (hitOpenRouterDailyQuota && !process.env.VELONA_API_KEY) {
       return res.status(429).json({
         error: "DAILY_QUOTA_EXHAUSTED",
         reply:
@@ -262,25 +215,18 @@ app.post("/chat", async (req, res) => {
       });
     }
 
-    console.error(
-      "No usable response after retries:",
-      lastError?.message || "Safety-label response"
-    );
-
-    return res.status(503).json({
-      error: "Goji couldn't complete that request.",
-    });
+    console.error("No usable response after retries:", lastError?.message || "Safety-label response");
+    return res.status(503).json({ error: "Goji couldn't complete that request." });
   } catch (error) {
     console.error("Chat error:", error);
-
-    return res.status(500).json({
-      error: "Goji encountered an unexpected error.",
-    });
+    return res.status(500).json({ error: "Goji encountered an unexpected error." });
   }
 });
 
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log(`Goji AI server running on port ${PORT}`);
+  console.log("Goji AI server running on port " + PORT);
 });
+
+```
