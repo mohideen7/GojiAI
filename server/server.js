@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 require("dotenv").config();
@@ -17,12 +16,32 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
-const ai = new OpenAI({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  baseURL: "https://openrouter.ai/api/v1",
-});
+const hasVelona = Boolean(process.env.VELONA_API_KEY);
+const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
 
-const MODEL = "openrouter/free";
+const providers = [];
+
+if (hasVelona) {
+  providers.push({
+    name: "velona",
+    client: new OpenAI({
+      apiKey: process.env.VELONA_API_KEY,
+      baseURL: process.env.VELONA_BASE_URL || "https://velona.in/v1",
+    }),
+    models: [process.env.VELONA_MODEL || "openai/gpt-6-luna"],
+  });
+}
+
+if (hasOpenRouter) {
+  providers.push({
+    name: "openrouter",
+    client: new OpenAI({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      baseURL: "https://openrouter.ai/api/v1",
+    }),
+    models: [process.env.OPENROUTER_MODEL || "openrouter/free"],
+  });
+}
 
 const SYSTEM_PROMPT =
   "You are Goji AI, a helpful personal AI assistant. " +
@@ -35,6 +54,7 @@ const SYSTEM_PROMPT =
 app.get("/", (req, res) => {
   res.json({
     message: "Goji AI server is running 🤖",
+    activeProviders: providers.map((p) => p.name),
   });
 });
 
@@ -102,7 +122,7 @@ app.post("/upload", upload.single("file"), async (req, res) => {
   }
 });
 
-// Chat endpoint with automatic retry
+// Chat endpoint with provider fallback and retry
 app.post("/chat", async (req, res) => {
   try {
     const {
@@ -115,6 +135,12 @@ app.post("/chat", async (req, res) => {
     if (typeof message !== "string" || !message.trim()) {
       return res.status(400).json({
         error: "Please enter a message.",
+      });
+    }
+
+    if (!providers.length) {
+      return res.status(500).json({
+        error: "No AI API key configured on server.",
       });
     }
 
@@ -153,80 +179,82 @@ app.post("/chat", async (req, res) => {
     ];
 
     let lastError;
+    let hitOpenRouterDailyQuota = false;
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        console.log(
-          `Chat attempt ${attempt} using ${MODEL}`
-        );
+    for (const provider of providers) {
+      for (const model of provider.models) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            console.log(
+              `Chat attempt ${attempt} using ${provider.name}:${model}`
+            );
 
-        const response = await ai.chat.completions.create({
-          model: MODEL,
-          messages,
-        });
+            const response = await provider.client.chat.completions.create({
+              model,
+              messages,
+            });
 
-        const reply =
-          response.choices?.[0]?.message?.content || "";
+            const reply =
+              response.choices?.[0]?.message?.content || "";
 
-        console.log("Model used:", response.model);
-        console.log("Raw AI reply:", JSON.stringify(reply));
+            console.log("Provider used:", provider.name);
+            console.log("Model used:", response.model || model);
+            console.log("Raw AI reply:", JSON.stringify(reply));
 
-        if (
-          reply.trim().toLowerCase() === "user safety: safe"
-        ) {
-          console.log("Safety-label response detected.");
+            if (reply.trim().toLowerCase() === "user safety: safe") {
+              console.log("Safety-label response detected.");
+              lastError = new Error("Safety-label response");
+              if (attempt < 2) continue;
+              break;
+            }
 
-          if (attempt < 2) {
-            continue;
+            if (reply.trim()) {
+              return res.json({ reply });
+            }
+
+            lastError = new Error("Model returned an empty reply");
+          } catch (error) {
+            const errorMessage = String(error.message || "").toLowerCase();
+
+            if (
+              provider.name === "openrouter" &&
+              error.status === 429 &&
+              errorMessage.includes("free-models-per-day")
+            ) {
+              console.log("OpenRouter daily free request limit reached.");
+              hitOpenRouterDailyQuota = true;
+              lastError = error;
+              break;
+            }
+
+            lastError = error;
+
+            console.error(
+              `Chat attempt ${attempt} failed (${provider.name}:${model}):`,
+              error.status,
+              error.message
+            );
+
+            const retryable = [408, 429, 500, 502, 503, 504].includes(
+              error.status
+            );
+
+            if (!retryable || attempt === 2) {
+              break;
+            }
           }
-
-          break;
-        }
-
-        if (reply.trim()) {
-          return res.json({ reply });
-        }
-
-        lastError = new Error("Model returned an empty reply");
-      
-      } catch (error) {
-        const errorMessage = String(
-          error.message || ""
-        ).toLowerCase();
-
-        // Stop immediately when the daily quota is exhausted.
-        if (
-          error.status === 429 &&
-          errorMessage.includes("free-models-per-day")
-        ) {
-          console.log("Daily request limit reached.");
-
-          return res.status(429).json({
-            error: "DAILY_QUOTA_EXHAUSTED",
-            reply:
-              "Hey! 🐉💙 Your daily limit has been reached. " +
-              "Please come back tomorrow, and we'll continue " +
-              "right where we left off! ✨",
-          });
-        }
-
-        lastError = error;
-
-        console.error(
-          `Chat attempt ${attempt} failed:`,
-          error.status,
-          error.message
-        );
-
-        const retryable = [
-          408, 429, 500, 502, 503, 504,
-        ].includes(error.status);
-
-        if (!retryable || attempt === 2) {
-          break;
         }
       }
+    }
 
+    if (hitOpenRouterDailyQuota && !hasVelona) {
+      return res.status(429).json({
+        error: "DAILY_QUOTA_EXHAUSTED",
+        reply:
+          "Hey! 🐉💙 Your daily limit has been reached. " +
+          "Please come back tomorrow, and we'll continue " +
+          "right where we left off! ✨",
+      });
     }
 
     console.error(
