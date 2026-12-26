@@ -120,6 +120,15 @@ app.post("/chat", async (req, res) => {
       return res.status(500).json({ error: "No AI API key configured on server." });
     }
 
+    console.log(
+      "Chat request received | hasPdf:",
+      Boolean(pdfText),
+      "| hasImage:",
+      Boolean(imageBase64),
+      "| imageLength:",
+      imageBase64 ? imageBase64.length : 0
+    );
+
     const userContent = [
       {
         type: "text",

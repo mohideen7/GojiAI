@@ -1,11 +1,11 @@
-
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
+import * as ImageManipulator from "expo-image-manipulator";
 import { fetch as expoFetch } from "expo/fetch";
 import { useEffect, useRef, useState } from "react";
-import { Animated, Easing } from "react-native";
-
 import {
+  Animated,
+  Easing,
   FlatList,
   Image,
   KeyboardAvoidingView,
@@ -15,14 +15,21 @@ import {
   TextInput,
   TouchableOpacity,
   View,
+  useWindowDimensions,
 } from "react-native";
-
 
 const mikuGojiImage = require("../../assets/images/miku_goji.png");
 const mikuImage = require("../../assets/images/miku.png");
 const gojiraImage = require("../../assets/images/gojira.png");
 
+const API_BASE_URL = "https://gojiai-1.onrender.com";
 
+type ChatMessage = {
+  id: string;
+  text: string;
+  sender: "user" | "ai";
+  imageUri?: string | null;
+};
 
 function ThinkingDots() {
   const animations = useRef([
@@ -83,17 +90,20 @@ function ThinkingDots() {
   );
 }
 
-
 export default function HomeScreen() {
+  const { width } = useWindowDimensions();
+  const isDesktop = width >= 768;
+
   const [message, setMessage] = useState("");
   const [isThinking, setIsThinking] = useState(false);
+
   const [uploadedFile, setUploadedFile] = useState<string | null>(null);
   const [uploadedPdfText, setUploadedPdfText] = useState("");
   const [uploadedImageBase64, setUploadedImageBase64] = useState<string | null>(null);
   const [uploadedImageMimeType, setUploadedImageMimeType] = useState<string | null>(null);
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
 
-  const [messages, setMessages] = useState([
+  const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: "1",
       text: "Hey! I'm Goji AI 🤖💙\nWhat can I help you with?",
@@ -101,169 +111,223 @@ export default function HomeScreen() {
     },
   ]);
 
-  
-const sendMessage = async () => {
-  if (!message.trim()) return;
+  const clearAttachments = () => {
+    setUploadedFile(null);
+    setUploadedPdfText("");
+    setUploadedImageBase64(null);
+    setUploadedImageMimeType(null);
+    setUploadedImage(null);
+  };
 
-  const userMessage = message.trim();
+  const fetchChatWithRetry = async (payload: {
+    message: string;
+    pdfText: string;
+    imageBase64: string | null;
+    imageMimeType: string | null;
+  }) => {
+    const delays = [0, 1500];
+    let lastError: unknown;
 
-  setMessages((old) => [
-    ...old,
-    {
-      id: Date.now().toString(),
-      text: userMessage,
-      sender: "user",
-    },
-  ]);
-
-  setMessage("");
-  setIsThinking(true);
-
-  try {
-    const response = await fetch(
-      "https://gojiai-1.onrender.com/chat",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          message: userMessage,
-          pdfText: uploadedPdfText,
-          imageBase64: uploadedImageBase64,
-          imageMimeType: uploadedImageMimeType,
-        }),
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (delays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
       }
-    );
 
-    const responseText = await response.text();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 90000);
 
-    console.log("Goji HTTP status:", response.status);
-    console.log("Goji response body:", responseText);
+      try {
+        const response = await expoFetch(`${API_BASE_URL}/chat`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
 
-    let data;
+        clearTimeout(timeoutId);
 
-    try {
-      data = JSON.parse(responseText);
-    } catch {
-      throw new Error(
-        `Goji returned non-JSON data (HTTP ${response.status}): ${responseText.slice(0, 200)}`
-      );
+        const responseText = await response.text();
+        let data: { reply?: string; error?: string };
+
+        try {
+          data = JSON.parse(responseText);
+        } catch {
+          throw new Error(
+            `Goji returned non-JSON data (HTTP ${response.status}): ${responseText.slice(0, 200)}`
+          );
+        }
+
+        if (data.error === "DAILY_QUOTA_EXHAUSTED") {
+          return {
+            reply:
+              data.reply ||
+              "Hey! 🐉💙 Your daily limit has been reached. Come back tomorrow!",
+          };
+        }
+
+        if (!response.ok) {
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+
+        return {
+          reply: data.reply || "No response from Goji.",
+        };
+      } catch (error) {
+        clearTimeout(timeoutId);
+        lastError = error;
+      }
     }
 
-    console.log("Goji server status:", response.status);
-    console.log("Goji server response:", data);
+    throw lastError;
+  };
 
-    
-    // Handle Goji's daily quota message
-    if (data.error === "DAILY_QUOTA_EXHAUSTED") {
+  const sendMessage = async () => {
+    if (!message.trim() || isThinking) return;
+
+    const userMessage = message.trim();
+    const sentImageUri = uploadedImage;
+    const payload = {
+      message: userMessage,
+      pdfText: uploadedPdfText,
+      imageBase64: uploadedImageBase64,
+      imageMimeType: uploadedImageMimeType,
+    };
+
+    setMessages((old) => [
+      ...old,
+      {
+        id: Date.now().toString(),
+        text: userMessage,
+        sender: "user",
+        imageUri: sentImageUri,
+      },
+    ]);
+
+    setMessage("");
+    clearAttachments();
+    setIsThinking(true);
+
+    try {
+      const result = await fetchChatWithRetry(payload);
+
       setMessages((old) => [
         ...old,
         {
           id: (Date.now() + 1).toString(),
-          text: data.reply,
+          text: result.reply,
           sender: "ai",
         },
       ]);
+    } catch (error: unknown) {
+      const errMessage =
+        error instanceof Error ? error.message : "Connection dropped.";
+      const friendlyError =
+        errMessage.includes("AbortError") || errMessage.includes("aborted")
+          ? "Goji took too long on this connection. Try again."
+          : `Goji error: ${errMessage}`;
 
-      return;
+      setMessages((old) => [
+        ...old,
+        {
+          id: (Date.now() + 1).toString(),
+          text: friendlyError,
+          sender: "ai",
+        },
+      ]);
+    } finally {
+      setIsThinking(false);
     }
-
-    // Handle other server errors normally
-    if (!response.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
-
-
-    setMessages((old) => [
-      ...old,
-      {
-        id: (Date.now() + 1).toString(),
-        text: data.reply || "No response from Goji.",
-        sender: "ai",
-      },
-    ]);
-  } catch (error: any) {
-    console.error("Goji connection error:", error);
-
-    setMessages((old) => [
-      ...old,
-      {
-        id: (Date.now() + 1).toString(),
-        text: `Goji error: ${error.message}`,
-        sender: "ai",
-      },
-    ]);
-  } finally {
-    setIsThinking(false);
-  }
-};
-
+  };
 
   const pickAndUploadFile = async () => {
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: ["application/pdf", "image/*"],
-        copyToCacheDirectory: false,
+        copyToCacheDirectory: true,
       });
 
-      if (result.canceled) return;
+      if (result.canceled || !result.assets?.length) return;
 
       const selectedFile = result.assets[0];
+      clearAttachments();
 
-      setUploadedFile(selectedFile.name);
+      const isImage =
+        selectedFile.mimeType?.startsWith("image/") ||
+        /\.(jpg|jpeg|png|webp|gif)$/i.test(selectedFile.name || "");
 
-      let imageBase64: string | null = null;
+      if (isImage) {
+        const manipulated = await ImageManipulator.manipulateAsync(
+          selectedFile.uri,
+          [{ resize: { width: 1024 } }],
+          {
+            compress: 0.5,
+            format: ImageManipulator.SaveFormat.JPEG,
+            base64: true,
+          }
+        );
 
-    if (selectedFile.mimeType?.startsWith("image/")) {
-    const imageFile = new File(selectedFile.uri);
-    imageBase64 = await imageFile.base64();
+        if (!manipulated.base64) {
+          setMessages((old) => [
+            ...old,
+            {
+              id: Date.now().toString(),
+              text: "Couldn't read image data. Try another photo.",
+              sender: "ai",
+            },
+          ]);
+          clearAttachments();
+          return;
+        }
 
-    setUploadedImageBase64(imageBase64);
-    setUploadedImageMimeType(selectedFile.mimeType);
+        setUploadedFile(selectedFile.name || "Image attached");
+        setUploadedImageBase64(manipulated.base64);
+        setUploadedImageMimeType("image/jpeg");
+        setUploadedImage(manipulated.uri);
+        return;
+      }
 
-   console.log("Image converted and saved for Goji Vision");
-}
+      if (
+        selectedFile.mimeType === "application/pdf" ||
+        /\.pdf$/i.test(selectedFile.name || "")
+      ) {
+        setUploadedFile(selectedFile.name);
+        const file = new File(selectedFile.uri);
+        const formData = new FormData();
+        formData.append("file", file as unknown as Blob);
 
-      console.log("Selected file:", selectedFile);
-
-      const file = new File(selectedFile.uri);
-
-      const formData = new FormData();
-
-      formData.append("file", file);
-
-      const response = await expoFetch(
-        "https://gojiai-1.onrender.com/upload",
-        {
+        const response = await expoFetch(`${API_BASE_URL}/upload`, {
           method: "POST",
           body: formData,
+        });
+
+        const data = await response.json();
+        if (response.ok) {
+          setUploadedPdfText(data.text || "");
+        } else {
+          clearAttachments();
+          setMessages((old) => [
+            ...old,
+            {
+              id: Date.now().toString(),
+              text: data.error || "Failed to process PDF.",
+              sender: "ai",
+            },
+          ]);
         }
-      );
-
-      const data = await response.json();
-
-      console.log("Upload status:", response.status);
-      console.log("Upload response:", data);
-
-      if (response.ok) {
-  setUploadedFile(selectedFile.name);
-
-  if (selectedFile.mimeType === "application/pdf") {
-    setUploadedPdfText(data.text || "");
-
-    console.log(
-      "PDF text saved:",
-      (data.text || "").length,
-      "characters"
-    );
-  } else if (selectedFile.mimeType?.startsWith("image/")) {
-    setUploadedImage(selectedFile.uri);
-    console.log("Image saved for Goji Vision");
-  }
-}
+      }
     } catch (error) {
       console.error("Upload error:", error);
+      clearAttachments();
+      setMessages((old) => [
+        ...old,
+        {
+          id: Date.now().toString(),
+          text: "Could not attach that file. Try again.",
+          sender: "ai",
+        },
+      ]);
     }
   };
 
@@ -272,151 +336,141 @@ const sendMessage = async () => {
       style={styles.container}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
-      {/* HEADER */}
-      <View style={styles.header}>
-        <Image
-          source={gojiraImage}
-          style={styles.gojiraHeader}
-        />
+      <View style={[styles.contentFrame, isDesktop && styles.desktopContentFrame]}>
+        {/* HEADER */}
+        <View style={[styles.header, isDesktop && styles.desktopHeader]}>
+          <Image source={gojiraImage} style={styles.gojiraHeader} />
 
-        <View style={styles.headerCenter}>
-          <Text style={styles.title}>Goji AI</Text>
+          <View style={styles.headerCenter}>
+            <Text style={styles.title}>Goji AI</Text>
+            <Text style={styles.subtitle}>Miku × Gojira AI Companion</Text>
+            <Text style={styles.online}>● Online</Text>
+          </View>
 
-          <Text style={styles.subtitle}>
-            Miku × Gojira AI Companion
-          </Text>
-
-          <Text style={styles.online}>● Online</Text>
+          <Image source={mikuImage} style={styles.mikuHeader} />
         </View>
 
-        <Image
-          source={mikuImage}
-          style={styles.mikuHeader}
-        />
-      </View>
-
-      {/* MAIN CHAT */}
-      <FlatList
-        data={messages}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.chat}
-        ListHeaderComponent={
-          <View style={styles.heroCard}>
-            <Image
-              source={mikuGojiImage}
-              style={styles.heroImage}
-            />
-
-            <Text style={styles.heroTitle}>
-              Welcome to Goji AI 💙
-            </Text>
-
-            <Text style={styles.heroSubtitle}>
-              Your Miku × Gojira AI companion
-            </Text>
-          </View>
-        }
-
-       
-
-        renderItem={({ item }) => (
-          <View
-            style={[
-              styles.messageRow,
-              item.sender === "user"
-                ? styles.userRow
-                : styles.aiRow,
-            ]}
-          >
-            {item.sender === "ai" && (
+        {/* MAIN CHAT */}
+        <FlatList
+          data={messages}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={[styles.chat, isDesktop && styles.desktopChat]}
+          ListHeaderComponent={
+            <View style={[styles.heroCard, isDesktop && styles.desktopHeroCard]}>
               <Image
-                source={gojiraImage}
-                style={styles.avatar}
+                source={mikuGojiImage}
+                style={[styles.heroImage, isDesktop && styles.desktopHeroImage]}
               />
-            )}
-
-            <View
-              style={[
-                styles.message,
-                item.sender === "user"
-                  ? styles.userMessage
-                  : styles.aiMessage,
-              ]}
-            >
-              <Text style={styles.messageText}>
-                {item.text}
+              <Text style={styles.heroTitle}>Welcome to Goji AI 💙</Text>
+              <Text style={styles.heroSubtitle}>
+                Your Miku × Gojira AI companion
               </Text>
             </View>
+          }
+          renderItem={({ item }) => (
+            <View
+              style={[
+                styles.messageRow,
+                item.sender === "user" ? styles.userRow : styles.aiRow,
+                isDesktop && styles.desktopMessageRow,
+                item.sender === "user" &&
+                  isDesktop &&
+                  styles.desktopUserMessageRow,
+              ]}
+            >
+              {item.sender === "ai" && (
+                <Image source={gojiraImage} style={styles.avatar} />
+              )}
 
-            {item.sender === "user" && (
-              <Image
-                source={mikuImage}
-                style={styles.avatar}
-              />
-            )}
-          </View>
-        
-        )}
+              <View
+                style={[
+                  styles.message,
+                  item.sender === "user" ? styles.userMessage : styles.aiMessage,
+                  isDesktop && styles.desktopMessage,
+                ]}
+              >
+                {item.sender === "user" && item.imageUri ? (
+                  <Image
+                    source={{ uri: item.imageUri }}
+                    style={styles.messageImage}
+                  />
+                ) : null}
+                <Text style={styles.messageText}>{item.text}</Text>
+              </View>
+
+              {item.sender === "user" && (
+                <Image source={mikuImage} style={styles.avatar} />
+              )}
+            </View>
+          )}
           ListFooterComponent={
-          isThinking ? (
-            <View style={[styles.messageRow, styles.aiRow]}>
-              <Image
-                source={gojiraImage}
-                style={styles.avatar}
-              />
-              <View style={[styles.message, styles.aiMessage]}>
-                <ThinkingDots />
+            isThinking ? (
+              <View style={[styles.messageRow, styles.aiRow]}>
+                <Image source={gojiraImage} style={styles.avatar} />
+                <View style={[styles.message, styles.aiMessage]}>
+                  <ThinkingDots />
+                </View>
               </View>
-            </View>
-          ) : uploadedFile ? (
-            <View style={styles.uploadedFile}>
-              <Text style={styles.uploadedFileIcon}>📄</Text>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.uploadedFileName}>
-                  {uploadedFile}
-                </Text>
-                <Text style={styles.uploadedFileStatus}>
-                  Uploaded ✓
-                </Text>
-              </View>
-            </View>
-          ) : null
-        }
-      />
-
-
-      {/* INPUT */}
-      <View style={styles.inputArea}>
-        {/* ATTACHMENT */}
-        <TouchableOpacity
-          style={styles.attachButton}
-          onPress={pickAndUploadFile}
-        >
-          <Text style={styles.attachText}>📎</Text>
-        </TouchableOpacity>
-
-        {/* VOICE */}
-        <TouchableOpacity style={styles.voiceButton}>
-          <Text style={styles.voiceText}>🎤</Text>
-        </TouchableOpacity>
-
-        {/* TEXT INPUT */}
-        <TextInput
-          style={styles.input}
-          placeholder="Message Goji AI..."
-          placeholderTextColor="#8B91A7"
-          value={message}
-          onChangeText={setMessage}
-          onSubmitEditing={sendMessage}
+            ) : null
+          }
         />
 
-        {/* SEND */}
-        <TouchableOpacity
-          style={styles.send}
-          onPress={sendMessage}
-        >
-          <Text style={styles.sendText}>➤</Text>
-        </TouchableOpacity>
+        {/* ATTACHMENT PREVIEW BAR */}
+        {(uploadedImage || uploadedFile) && (
+          <View
+            style={[
+              styles.uploadedFileBar,
+              isDesktop && styles.desktopInputArea,
+            ]}
+          >
+            {uploadedImage ? (
+              <Image
+                source={{ uri: uploadedImage }}
+                style={styles.previewThumbnail}
+              />
+            ) : (
+              <Text style={styles.uploadedFileIcon}>📄</Text>
+            )}
+            <View style={{ flex: 1 }}>
+              <Text style={styles.uploadedFileName} numberOfLines={1}>
+                {uploadedFile || "Attachment ready"}
+              </Text>
+              <Text style={styles.uploadedFileStatus}>
+                {uploadedImage ? "Image ready to send ✓" : "PDF ready ✓"}
+              </Text>
+            </View>
+            <TouchableOpacity onPress={clearAttachments}>
+              <Text style={styles.clearAttachmentText}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* INPUT */}
+        <View style={[styles.inputArea, isDesktop && styles.desktopInputArea]}>
+          <TouchableOpacity
+            style={styles.attachButton}
+            onPress={pickAndUploadFile}
+          >
+            <Text style={styles.attachText}>📎</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity style={styles.voiceButton}>
+            <Text style={styles.voiceText}>🎤</Text>
+          </TouchableOpacity>
+
+          <TextInput
+            style={styles.input}
+            placeholder="Message Goji AI..."
+            placeholderTextColor="#8B91A7"
+            value={message}
+            onChangeText={setMessage}
+            onSubmitEditing={sendMessage}
+          />
+
+          <TouchableOpacity style={styles.send} onPress={sendMessage}>
+            <Text style={styles.sendText}>➤</Text>
+          </TouchableOpacity>
+        </View>
       </View>
     </KeyboardAvoidingView>
   );
@@ -427,7 +481,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#080D18",
   },
-
+  contentFrame: {
+    flex: 1,
+    width: "100%",
+  },
+  desktopContentFrame: {
+    maxWidth: 1100,
+    alignSelf: "center",
+  },
+  desktopHeader: {
+    paddingTop: 20,
+    paddingHorizontal: 24,
+  },
   header: {
     paddingTop: 48,
     paddingBottom: 12,
@@ -438,47 +503,46 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: "#20D9D2",
   },
-
   gojiraHeader: {
     width: 65,
     height: 65,
     resizeMode: "contain",
   },
-
   mikuHeader: {
     width: 65,
     height: 65,
     resizeMode: "contain",
   },
-
   headerCenter: {
     flex: 1,
     alignItems: "center",
   },
-
   title: {
     color: "#FFFFFF",
     fontSize: 25,
     fontWeight: "800",
   },
-
   subtitle: {
     color: "#63E8E1",
     fontSize: 11,
     marginTop: 2,
   },
-
   online: {
     color: "#FF72AE",
     fontSize: 11,
     marginTop: 2,
   },
-
   chat: {
     padding: 14,
     paddingBottom: 20,
   },
-
+  desktopChat: {
+    width: "100%",
+    maxWidth: 960,
+    alignSelf: "center",
+    paddingHorizontal: 24,
+    paddingTop: 20,
+  },
   heroCard: {
     backgroundColor: "#111C2B",
     borderRadius: 22,
@@ -487,13 +551,19 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#20D9D2",
   },
-
+  desktopHeroCard: {
+    width: "100%",
+    maxWidth: 760,
+    alignSelf: "center",
+  },
   heroImage: {
     width: "100%",
     height: 190,
     resizeMode: "cover",
   },
-
+  desktopHeroImage: {
+    height: 240,
+  },
   heroTitle: {
     color: "#FFFFFF",
     textAlign: "center",
@@ -501,7 +571,6 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     marginTop: 12,
   },
-
   heroSubtitle: {
     color: "#FF72AE",
     textAlign: "center",
@@ -509,21 +578,25 @@ const styles = StyleSheet.create({
     marginTop: 4,
     marginBottom: 14,
   },
-
   messageRow: {
     flexDirection: "row",
     alignItems: "flex-end",
     marginVertical: 6,
   },
-
   aiRow: {
     alignSelf: "flex-start",
   },
-
   userRow: {
     alignSelf: "flex-end",
   },
-
+  desktopMessageRow: {
+    width: "100%",
+    maxWidth: 760,
+    alignSelf: "center",
+  },
+  desktopUserMessageRow: {
+    justifyContent: "flex-end",
+  },
   avatar: {
     width: 38,
     height: 38,
@@ -531,62 +604,76 @@ const styles = StyleSheet.create({
     resizeMode: "cover",
     marginHorizontal: 6,
   },
-
   message: {
     maxWidth: "70%",
     paddingHorizontal: 15,
     paddingVertical: 12,
     borderRadius: 18,
   },
-
+  desktopMessage: {
+    maxWidth: "78%",
+  },
   aiMessage: {
     backgroundColor: "#182536",
     borderBottomLeftRadius: 5,
     borderWidth: 1,
     borderColor: "#284050",
   },
-
   userMessage: {
     backgroundColor: "#147F8A",
     borderBottomRightRadius: 5,
     borderWidth: 1,
     borderColor: "#3BE1D9",
   },
-
+  messageImage: {
+    width: 200,
+    height: 200,
+    borderRadius: 12,
+    marginBottom: 8,
+    resizeMode: "cover",
+  },
   messageText: {
     color: "#FFFFFF",
     fontSize: 16,
     lineHeight: 22,
   },
-
-  uploadedFile: {
+  uploadedFileBar: {
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: "#111C2B",
-    borderRadius: 15,
+    borderTopWidth: 1,
+    borderTopColor: "#20D9D2",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  previewThumbnail: {
+    width: 44,
+    height: 44,
+    borderRadius: 8,
+    marginRight: 10,
     borderWidth: 1,
     borderColor: "#20D9D2",
-    padding: 12,
-    marginBottom: 12,
   },
-
   uploadedFileIcon: {
     fontSize: 25,
     marginRight: 10,
   },
-
   uploadedFileName: {
     color: "#FFFFFF",
     fontSize: 14,
     fontWeight: "600",
   },
-
   uploadedFileStatus: {
     color: "#63E8E1",
     fontSize: 12,
-    marginTop: 3,
+    marginTop: 2,
   },
-
+  clearAttachmentText: {
+    color: "#FF72AE",
+    fontSize: 18,
+    fontWeight: "700",
+    paddingHorizontal: 8,
+  },
   inputArea: {
     flexDirection: "row",
     alignItems: "center",
@@ -595,7 +682,10 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: "#263044",
   },
-
+  desktopInputArea: {
+    width: "100%",
+    paddingHorizontal: 24,
+  },
   attachButton: {
     width: 46,
     height: 46,
@@ -605,11 +695,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginRight: 7,
   },
-
   attachText: {
     fontSize: 19,
   },
-
   voiceButton: {
     width: 46,
     height: 46,
@@ -619,11 +707,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginRight: 7,
   },
-
   voiceText: {
     fontSize: 19,
   },
-
   input: {
     flex: 1,
     height: 46,
@@ -635,7 +721,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#344158",
   },
-
   send: {
     width: 46,
     height: 46,
@@ -645,7 +730,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginLeft: 7,
   },
-
   sendText: {
     color: "#FFFFFF",
     fontSize: 22,
