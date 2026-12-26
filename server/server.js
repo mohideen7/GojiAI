@@ -116,30 +116,45 @@ app.post("/speak", async (req, res) => {
       return res.status(400).json({ error: "Text is required for speech." });
     }
 
-    const velona = providers.find((p) => p.name === "velona");
-    if (!velona) {
+    if (!process.env.VELONA_API_KEY) {
       return res.status(400).json({ error: "Velona TTS is not configured." });
     }
 
     const clippedText = text.trim().slice(0, 600);
     const model = process.env.VELONA_TTS_MODEL || "gpt-4o-mini-tts";
-    const selectedVoice = typeof voice === "string" && voice.trim() ? voice.trim() : "alloy";
+    const selectedVoice =
+      typeof voice === "string" && voice.trim() ? voice.trim() : "nova";
+    const speechUrl =
+      process.env.VELONA_TTS_URL || "https://velona.in/gateway/v1/audio/speech";
 
-    const speech = await velona.client.audio.speech.create({
-      model,
-      voice: selectedVoice,
-      input: clippedText,
+    const response = await fetch(speechUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.VELONA_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        voice: selectedVoice,
+        input: clippedText,
+      }),
     });
 
-    const arrayBuffer = await speech.arrayBuffer();
-    const audioBuffer = Buffer.from(arrayBuffer);
+    if (!response.ok) {
+      const errText = await response.text();
+      console.error("Speak error:", response.status, errText);
+      return res.status(response.status).json({
+        error: errText || "Failed to generate voice audio.",
+      });
+    }
 
+    const audioBuffer = Buffer.from(await response.arrayBuffer());
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("Cache-Control", "no-store");
     return res.send(audioBuffer);
   } catch (error) {
     console.error("Speak error:", error?.status, error?.message || error);
-    return res.status(error?.status || 500).json({
+    return res.status(500).json({
       error: error?.message || "Failed to generate voice audio.",
     });
   }
