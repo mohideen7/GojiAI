@@ -182,12 +182,12 @@ app.post("/speak", async (req, res) => {
     const audioBuffer = await requestSpeech({
       url: process.env.FALLBACK_TTS_URL,
       apiKey: process.env.FALLBACK_TTS_API_KEY,
-      model: process.env.FALLBACK_TTS_MODEL || "tts-1",
-      voice: selectedVoice,
-      input: clippedText,
+      model: process.env.FALLBACK_TTS_MODEL || "canopylabs/orpheus-v1-english",
+      voice: "diana", // Groq voices: autumn, diana, hannah, austin, daniel, troy
+      input: clippedText.slice(0, 200),
     });
 
-    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Content-Type", "audio/wav");
     res.setHeader("Cache-Control", "no-store");
     return res.send(audioBuffer);
   } catch (error) {
