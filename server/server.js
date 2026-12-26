@@ -57,14 +57,19 @@ const SYSTEM_PROMPT =
   "If the answer isn't in the document, say so honestly. " +
   "If an image is provided, analyze its actual contents and answer the user's question about it.";
 
-async function requestSpeech({ url, apiKey, model, voice, input }) {
+async function requestSpeech({ url, apiKey, model, voice, input, responseFormat = "mp3" }) {
   const response = await fetch(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ model, voice, input }),
+    body: JSON.stringify({
+      model,
+      voice,
+      input,
+      response_format: responseFormat,
+    }),
   });
 
   const contentType = response.headers.get("content-type") || "";
@@ -185,6 +190,7 @@ app.post("/speak", async (req, res) => {
       model: process.env.FALLBACK_TTS_MODEL || "canopylabs/orpheus-v1-english",
       voice: "diana", // Groq voices: autumn, diana, hannah, austin, daniel, troy
       input: clippedText.slice(0, 200),
+      responseFormat: "wav",
     });
 
     res.setHeader("Content-Type", "audio/wav");
