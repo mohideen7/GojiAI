@@ -57,6 +57,38 @@ const SYSTEM_PROMPT =
   "If the answer isn't in the document, say so honestly. " +
   "If an image is provided, analyze its actual contents and answer the user's question about it.";
 
+async function requestSpeech({ url, apiKey, model, voice, input }) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ model, voice, input }),
+  });
+
+  const contentType = response.headers.get("content-type") || "";
+  if (!response.ok) {
+    const errText = await response.text();
+    const err = new Error(errText || "Failed to generate voice audio.");
+    err.status = response.status;
+    throw err;
+  }
+
+  if (contentType.includes("application/json")) {
+    const json = await response.json();
+    const b64 = json?.data?.audio?.b64_json;
+    if (!b64) {
+      const err = new Error("No audio returned by provider.");
+      err.status = 502;
+      throw err;
+    }
+    return Buffer.from(b64, "base64");
+  }
+
+  return Buffer.from(await response.arrayBuffer());
+}
+
 app.get("/", (req, res) => {
   res.json({
     message: "Goji AI server is running 🤖",
@@ -111,69 +143,58 @@ app.post("/upload", upload.single("file"), async (req, res) => {
 app.post("/speak", async (req, res) => {
   try {
     const { text, voice } = req.body || {};
-
     if (typeof text !== "string" || !text.trim()) {
       return res.status(400).json({ error: "Text is required for speech." });
     }
 
-    if (!process.env.VELONA_API_KEY) {
-      return res.status(400).json({ error: "Velona TTS is not configured." });
-    }
-
     const clippedText = text.trim().slice(0, 600);
-    const model = process.env.VELONA_TTS_MODEL || "gpt-4o-mini-tts";
     const selectedVoice =
       typeof voice === "string" && voice.trim() ? voice.trim() : "nova";
-    const speechUrl =
-      process.env.VELONA_TTS_URL || "https://velona.in/gateway/v1/audio/speech";
 
-    const response = await fetch(speechUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.VELONA_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        voice: selectedVoice,
-        input: clippedText,
-      }),
-    });
-
-    const contentType = response.headers.get("content-type") || "";
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error("Speak error:", response.status, errText);
-      return res.status(response.status).json({
-        error: errText || "Failed to generate voice audio.",
-      });
-    }
-
-    let audioBuffer;
-    if (contentType.includes("application/json")) {
-      const json = await response.json();
-      const b64 = json?.data?.audio?.b64_json;
-      if (!b64) {
-        console.error(
-          "Speak error: Missing b64_json",
-          JSON.stringify(json).slice(0, 300)
-        );
-        return res.status(502).json({ error: "No audio returned by Velona." });
+    if (process.env.VELONA_API_KEY) {
+      try {
+        const audioBuffer = await requestSpeech({
+          url:
+            process.env.VELONA_TTS_URL ||
+            "https://velona.in/gateway/v1/audio/speech",
+          apiKey: process.env.VELONA_API_KEY,
+          model: process.env.VELONA_TTS_MODEL || "gpt-4o-mini-tts",
+          voice: selectedVoice,
+          input: clippedText,
+        });
+        res.setHeader("Content-Type", "audio/mpeg");
+        res.setHeader("Cache-Control", "no-store");
+        return res.send(audioBuffer);
+      } catch (err) {
+        console.error("Speak error (velona):", err?.status, err?.message || err);
+        if (!process.env.FALLBACK_TTS_API_KEY || !process.env.FALLBACK_TTS_URL) {
+          return res
+            .status(err?.status || 503)
+            .json({ error: err?.message || "TTS unavailable." });
+        }
       }
-      audioBuffer = Buffer.from(b64, "base64");
-    } else {
-      audioBuffer = Buffer.from(await response.arrayBuffer());
     }
+
+    if (!process.env.FALLBACK_TTS_API_KEY || !process.env.FALLBACK_TTS_URL) {
+      return res.status(400).json({ error: "TTS is not configured." });
+    }
+
+    const audioBuffer = await requestSpeech({
+      url: process.env.FALLBACK_TTS_URL,
+      apiKey: process.env.FALLBACK_TTS_API_KEY,
+      model: process.env.FALLBACK_TTS_MODEL || "tts-1",
+      voice: selectedVoice,
+      input: clippedText,
+    });
 
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("Cache-Control", "no-store");
     return res.send(audioBuffer);
   } catch (error) {
     console.error("Speak error:", error?.status, error?.message || error);
-    return res.status(500).json({
-      error: error?.message || "Failed to generate voice audio.",
-    });
+    return res
+      .status(error?.status || 500)
+      .json({ error: error?.message || "Failed to generate voice audio." });
   }
 });
 
