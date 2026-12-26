@@ -1,5 +1,6 @@
+import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from "expo-audio";
 import * as DocumentPicker from "expo-document-picker";
-import { File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import * as ImageManipulator from "expo-image-manipulator";
 import { fetch as expoFetch } from "expo/fetch";
 import { useEffect, useRef, useState } from "react";
@@ -96,6 +97,9 @@ export default function HomeScreen() {
 
   const [message, setMessage] = useState("");
   const [isThinking, setIsThinking] = useState(false);
+  const [autoRead, setAutoRead] = useState(false);
+  const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
 
   const [uploadedFile, setUploadedFile] = useState<string | null>(null);
   const [uploadedPdfText, setUploadedPdfText] = useState("");
@@ -110,6 +114,82 @@ export default function HomeScreen() {
       sender: "ai",
     },
   ]);
+
+  const audioCacheRef = useRef<Record<string, string>>({});
+  const activePlayerRef = useRef<AudioPlayer | null>(null);
+
+  const stopActiveAudio = () => {
+    if (activePlayerRef.current) {
+      try {
+        activePlayerRef.current.pause();
+        activePlayerRef.current.remove();
+      } catch {
+        // ignore cleanup errors
+      }
+      activePlayerRef.current = null;
+    }
+    setPlayingMessageId(null);
+  };
+
+  useEffect(() => {
+    setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: false,
+    }).catch(() => {});
+
+    return () => {
+      stopActiveAudio();
+    };
+  }, []);
+
+  const toggleSpeakMessage = async (msg: ChatMessage) => {
+    if (playingMessageId === msg.id) {
+      stopActiveAudio();
+      return;
+    }
+
+    stopActiveAudio();
+    setLoadingAudioId(msg.id);
+
+    try {
+      let localUri = audioCacheRef.current[msg.id];
+
+      if (!localUri) {
+        const response = await expoFetch(`${API_BASE_URL}/speak`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: msg.text, voice: "nova" }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`TTS HTTP ${response.status}`);
+        }
+
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const outFile = new File(Paths.cache, `goji_tts_${msg.id}.mp3`);
+        outFile.write(bytes);
+        localUri = outFile.uri;
+        audioCacheRef.current[msg.id] = localUri;
+      }
+
+      const player = createAudioPlayer({ uri: localUri });
+      activePlayerRef.current = player;
+      setPlayingMessageId(msg.id);
+
+      player.addListener("playbackStatusUpdate", (status) => {
+        if (status.didJustFinish) {
+          stopActiveAudio();
+        }
+      });
+
+      player.play();
+    } catch (error) {
+      console.error("Speak error:", error);
+      stopActiveAudio();
+    } finally {
+      setLoadingAudioId(null);
+    }
+  };
 
   const clearAttachments = () => {
     setUploadedFile(null);
@@ -211,15 +291,17 @@ export default function HomeScreen() {
 
     try {
       const result = await fetchChatWithRetry(payload);
+      const aiMsg: ChatMessage = {
+        id: (Date.now() + 1).toString(),
+        text: result.reply,
+        sender: "ai",
+      };
 
-      setMessages((old) => [
-        ...old,
-        {
-          id: (Date.now() + 1).toString(),
-          text: result.reply,
-          sender: "ai",
-        },
-      ]);
+      setMessages((old) => [...old, aiMsg]);
+
+      if (autoRead) {
+        toggleSpeakMessage(aiMsg);
+      }
     } catch (error: unknown) {
       const errMessage =
         error instanceof Error ? error.message : "Connection dropped.";
@@ -344,7 +426,14 @@ export default function HomeScreen() {
           <View style={styles.headerCenter}>
             <Text style={styles.title}>Goji AI</Text>
             <Text style={styles.subtitle}>Miku × Gojira AI Companion</Text>
-            <Text style={styles.online}>● Online</Text>
+            <TouchableOpacity
+              style={[styles.autoReadPill, autoRead && styles.autoReadPillActive]}
+              onPress={() => setAutoRead((prev) => !prev)}
+            >
+              <Text style={styles.autoReadText}>
+                Auto-read: {autoRead ? "ON" : "OFF"}
+              </Text>
+            </TouchableOpacity>
           </View>
 
           <Image source={mikuImage} style={styles.mikuHeader} />
@@ -396,6 +485,20 @@ export default function HomeScreen() {
                   />
                 ) : null}
                 <Text style={styles.messageText}>{item.text}</Text>
+                {item.sender === "ai" && (
+                  <TouchableOpacity
+                    style={styles.speakButton}
+                    onPress={() => toggleSpeakMessage(item)}
+                  >
+                    <Text style={styles.speakButtonText}>
+                      {loadingAudioId === item.id
+                        ? "⏳ Loading..."
+                        : playingMessageId === item.id
+                        ? "⏸ Pause"
+                        : "🔊 Play"}
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
 
               {item.sender === "user" && (
@@ -454,8 +557,16 @@ export default function HomeScreen() {
             <Text style={styles.attachText}>📎</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.voiceButton}>
-            <Text style={styles.voiceText}>🎤</Text>
+          <TouchableOpacity
+            style={styles.voiceButton}
+            onPress={() => {
+              const lastAi = [...messages].reverse().find((m) => m.sender === "ai");
+              if (lastAi) toggleSpeakMessage(lastAi);
+            }}
+          >
+            <Text style={styles.voiceText}>
+              {playingMessageId ? "⏹" : "🎤"}
+            </Text>
           </TouchableOpacity>
 
           <TextInput
@@ -527,10 +638,23 @@ const styles = StyleSheet.create({
     fontSize: 11,
     marginTop: 2,
   },
-  online: {
-    color: "#FF72AE",
+  autoReadPill: {
+    marginTop: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 12,
+    backgroundColor: "#1B2638",
+    borderWidth: 1,
+    borderColor: "#344158",
+  },
+  autoReadPillActive: {
+    backgroundColor: "#134E56",
+    borderColor: "#63E8E1",
+  },
+  autoReadText: {
+    color: "#FFFFFF",
     fontSize: 11,
-    marginTop: 2,
+    fontWeight: "700",
   },
   chat: {
     padding: 14,
@@ -636,6 +760,21 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 16,
     lineHeight: 22,
+  },
+  speakButton: {
+    alignSelf: "flex-start",
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
+    backgroundColor: "#22344A",
+    borderWidth: 1,
+    borderColor: "#35536B",
+  },
+  speakButtonText: {
+    color: "#63E8E1",
+    fontSize: 12,
+    fontWeight: "700",
   },
   uploadedFileBar: {
     flexDirection: "row",

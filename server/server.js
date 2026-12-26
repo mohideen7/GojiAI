@@ -108,6 +108,43 @@ app.post("/upload", upload.single("file"), async (req, res) => {
   }
 });
 
+app.post("/speak", async (req, res) => {
+  try {
+    const { text, voice } = req.body || {};
+
+    if (typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Text is required for speech." });
+    }
+
+    const velona = providers.find((p) => p.name === "velona");
+    if (!velona) {
+      return res.status(400).json({ error: "Velona TTS is not configured." });
+    }
+
+    const clippedText = text.trim().slice(0, 600);
+    const model = process.env.VELONA_TTS_MODEL || "gpt-4o-mini-tts";
+    const selectedVoice = typeof voice === "string" && voice.trim() ? voice.trim() : "alloy";
+
+    const speech = await velona.client.audio.speech.create({
+      model,
+      voice: selectedVoice,
+      input: clippedText,
+    });
+
+    const arrayBuffer = await speech.arrayBuffer();
+    const audioBuffer = Buffer.from(arrayBuffer);
+
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(audioBuffer);
+  } catch (error) {
+    console.error("Speak error:", error?.status, error?.message || error);
+    return res.status(error?.status || 500).json({
+      error: error?.message || "Failed to generate voice audio.",
+    });
+  }
+});
+
 app.post("/chat", async (req, res) => {
   try {
     const { message, pdfText, imageBase64, imageMimeType } = req.body;
