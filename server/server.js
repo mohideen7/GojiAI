@@ -140,6 +140,8 @@ app.post("/speak", async (req, res) => {
       }),
     });
 
+    const contentType = response.headers.get("content-type") || "";
+
     if (!response.ok) {
       const errText = await response.text();
       console.error("Speak error:", response.status, errText);
@@ -148,7 +150,22 @@ app.post("/speak", async (req, res) => {
       });
     }
 
-    const audioBuffer = Buffer.from(await response.arrayBuffer());
+    let audioBuffer;
+    if (contentType.includes("application/json")) {
+      const json = await response.json();
+      const b64 = json?.data?.audio?.b64_json;
+      if (!b64) {
+        console.error(
+          "Speak error: Missing b64_json",
+          JSON.stringify(json).slice(0, 300)
+        );
+        return res.status(502).json({ error: "No audio returned by Velona." });
+      }
+      audioBuffer = Buffer.from(b64, "base64");
+    } else {
+      audioBuffer = Buffer.from(await response.arrayBuffer());
+    }
+
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("Cache-Control", "no-store");
     return res.send(audioBuffer);
@@ -169,7 +186,9 @@ app.post("/chat", async (req, res) => {
     }
 
     if (!providers.length) {
-      return res.status(500).json({ error: "No AI API key configured on server." });
+      return res
+        .status(500)
+        .json({ error: "No AI API key configured on server." });
     }
 
     console.log(
@@ -197,7 +216,11 @@ app.post("/chat", async (req, res) => {
       userContent.push({
         type: "image_url",
         image_url: {
-          url: "data:" + (imageMimeType || "image/jpeg") + ";base64," + imageBase64,
+          url:
+            "data:" +
+            (imageMimeType || "image/jpeg") +
+            ";base64," +
+            imageBase64,
         },
       });
     }
@@ -214,7 +237,9 @@ app.post("/chat", async (req, res) => {
       for (const model of provider.models) {
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
-            console.log("Chat attempt " + attempt + " using " + provider.name + ":" + model);
+            console.log(
+              "Chat attempt " + attempt + " using " + provider.name + ":" + model
+            );
 
             const response = await provider.client.chat.completions.create({
               model,
@@ -253,7 +278,13 @@ app.post("/chat", async (req, res) => {
 
             lastError = error;
             console.error(
-              "Chat attempt " + attempt + " failed (" + provider.name + ":" + model + "):",
+              "Chat attempt " +
+                attempt +
+                " failed (" +
+                provider.name +
+                ":" +
+                model +
+                "):",
               error.status,
               error.message
             );
@@ -275,11 +306,18 @@ app.post("/chat", async (req, res) => {
       });
     }
 
-    console.error("No usable response after retries:", lastError?.message || "Safety-label response");
-    return res.status(503).json({ error: "Goji couldn't complete that request." });
+    console.error(
+      "No usable response after retries:",
+      lastError?.message || "Safety-label response"
+    );
+    return res
+      .status(503)
+      .json({ error: "Goji couldn't complete that request." });
   } catch (error) {
     console.error("Chat error:", error);
-    return res.status(500).json({ error: "Goji encountered an unexpected error." });
+    return res
+      .status(500)
+      .json({ error: "Goji encountered an unexpected error." });
   }
 });
 
