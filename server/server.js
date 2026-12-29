@@ -6,6 +6,12 @@ const OpenAI = require("openai");
 const multer = require("multer");
 const { PDFParse } = require("pdf-parse");
 const fs = require("fs");
+const { createClient } = require("@supabase/supabase-js");
+
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_KEY
+);
 
 fs.mkdirSync("uploads", { recursive: true });
 
@@ -188,7 +194,7 @@ app.post("/speak", async (req, res) => {
       url: process.env.FALLBACK_TTS_URL,
       apiKey: process.env.FALLBACK_TTS_API_KEY,
       model: process.env.FALLBACK_TTS_MODEL || "canopylabs/orpheus-v1-english",
-      voice: "diana", // Groq voices: autumn, diana, hannah, austin, daniel, troy
+      voice: "diana",
       input: clippedText.slice(0, 200),
       responseFormat: "wav",
     });
@@ -204,9 +210,55 @@ app.post("/speak", async (req, res) => {
   }
 });
 
+app.get("/memory/:userId", async (req, res) => {
+  try {
+    const userId = String(req.params.userId || "").trim();
+    if (!userId) {
+      return res.status(400).json({ error: "Missing userId" });
+    }
+
+    const { data, error } = await supabase
+      .from("user_memory")
+      .select("notes")
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (error) {
+      return res.status(500).json({ error: error.message });
+    }
+
+    return res.json({ userId, notes: data?.notes || "" });
+  } catch (error) {
+    console.error("Memory read error:", error);
+    return res.status(500).json({ error: "Failed to read memory" });
+  }
+});
+
+app.post("/memory", async (req, res) => {
+  try {
+    const { userId, notes = "" } = req.body || {};
+    if (!userId) {
+      return res.status(400).json({ error: "Missing userId" });
+    }
+
+    const { error } = await supabase
+      .from("user_memory")
+      .upsert({ user_id: String(userId), notes: String(notes) });
+
+    if (error) {
+      return res.status(500).json({ error: error.message });
+    }
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("Memory save error:", error);
+    return res.status(500).json({ error: "Failed to save memory" });
+  }
+});
+
 app.post("/chat", async (req, res) => {
   try {
-    const { message, pdfText, imageBase64, imageMimeType } = req.body;
+    const { userId, message, pdfText, imageBase64, imageMimeType } = req.body;
 
     if (typeof message !== "string" || !message.trim()) {
       return res.status(400).json({ error: "Please enter a message." });
@@ -219,13 +271,34 @@ app.post("/chat", async (req, res) => {
     }
 
     console.log(
-      "Chat request received | hasPdf:",
+      "Chat request received | hasUserId:",
+      Boolean(userId),
+      "| hasPdf:",
       Boolean(pdfText),
       "| hasImage:",
       Boolean(imageBase64),
       "| imageLength:",
       imageBase64 ? imageBase64.length : 0
     );
+
+    let userNotes = "";
+    if (userId) {
+      const { data, error } = await supabase
+        .from("user_memory")
+        .select("notes")
+        .eq("user_id", String(userId))
+        .maybeSingle();
+
+      if (error) {
+        console.error("Memory read error:", error.message);
+      } else {
+        userNotes = data?.notes || "";
+      }
+    }
+
+    const systemPromptWithMemory = userNotes
+      ? `${SYSTEM_PROMPT}\n\nWhat you remember about this user:\n${userNotes}`
+      : SYSTEM_PROMPT;
 
     const userContent = [
       {
@@ -253,7 +326,7 @@ app.post("/chat", async (req, res) => {
     }
 
     const messages = [
-      { role: "system", content: SYSTEM_PROMPT },
+      { role: "system", content: systemPromptWithMemory },
       { role: "user", content: userContent },
     ];
 
