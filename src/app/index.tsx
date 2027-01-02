@@ -10,6 +10,7 @@ import {
   FlatList,
   Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   StyleSheet,
   Text,
@@ -18,6 +19,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { fetchGojiMemory, getGojiUserId, saveGojiMemory } from "../gojiMemory";
 
 const mikuGojiImage = require("../../assets/images/miku_goji.png");
 const mikuImage = require("../../assets/images/miku.png");
@@ -101,6 +103,10 @@ export default function HomeScreen() {
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
   const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
 
+  const [memoryVisible, setMemoryVisible] = useState(false);
+  const [memoryNotes, setMemoryNotes] = useState("");
+  const [memoryStatus, setMemoryStatus] = useState("");
+
   const [uploadedFile, setUploadedFile] = useState<string | null>(null);
   const [uploadedPdfText, setUploadedPdfText] = useState("");
   const [uploadedImageBase64, setUploadedImageBase64] = useState<string | null>(null);
@@ -141,6 +147,28 @@ export default function HomeScreen() {
       stopActiveAudio();
     };
   }, []);
+
+  const openMemory = async () => {
+    setMemoryVisible(true);
+    setMemoryStatus("Loading...");
+    try {
+      const notes = await fetchGojiMemory();
+      setMemoryNotes(notes);
+      setMemoryStatus("Synced");
+    } catch {
+      setMemoryStatus("Failed to load");
+    }
+  };
+
+  const handleSaveMemory = async () => {
+    setMemoryStatus("Saving...");
+    try {
+      await saveGojiMemory(memoryNotes);
+      setMemoryStatus("Saved");
+    } catch {
+      setMemoryStatus("Failed to save");
+    }
+  };
 
   const toggleSpeakMessage = async (msg: ChatMessage) => {
     if (playingMessageId === msg.id) {
@@ -200,6 +228,7 @@ export default function HomeScreen() {
   };
 
   const fetchChatWithRetry = async (payload: {
+    userId: string;
     message: string;
     pdfText: string;
     imageBase64: string | null;
@@ -268,7 +297,9 @@ export default function HomeScreen() {
 
     const userMessage = message.trim();
     const sentImageUri = uploadedImage;
+    const userId = await getGojiUserId();
     const payload = {
+      userId,
       message: userMessage,
       pdfText: uploadedPdfText,
       imageBase64: uploadedImageBase64,
@@ -426,14 +457,19 @@ export default function HomeScreen() {
           <View style={styles.headerCenter}>
             <Text style={styles.title}>Goji AI</Text>
             <Text style={styles.subtitle}>Miku × Gojira AI Companion</Text>
-            <TouchableOpacity
-              style={[styles.autoReadPill, autoRead && styles.autoReadPillActive]}
-              onPress={() => setAutoRead((prev) => !prev)}
-            >
-              <Text style={styles.autoReadText}>
-                Auto-read: {autoRead ? "ON" : "OFF"}
-              </Text>
-            </TouchableOpacity>
+            <View style={styles.headerControls}>
+              <TouchableOpacity
+                style={[styles.autoReadPill, autoRead && styles.autoReadPillActive]}
+                onPress={() => setAutoRead((prev) => !prev)}
+              >
+                <Text style={styles.autoReadText}>
+                  Auto-read: {autoRead ? "ON" : "OFF"}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.memoryPill} onPress={openMemory}>
+                <Text style={styles.memoryPillText}>Memory</Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           <Image source={mikuImage} style={styles.mikuHeader} />
@@ -583,6 +619,46 @@ export default function HomeScreen() {
           </TouchableOpacity>
         </View>
       </View>
+
+      {/* MEMORY MODAL */}
+      <Modal
+        visible={memoryVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMemoryVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Goji Memory</Text>
+            <Text style={styles.modalSubtitle}>
+              Saved per device ID in Supabase so Goji remembers preferences.
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              value={memoryNotes}
+              onChangeText={setMemoryNotes}
+              placeholder="Example: Call me Haru and keep replies short."
+              placeholderTextColor="#7898A8"
+              multiline
+            />
+            <Text style={styles.modalStatus}>{memoryStatus}</Text>
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={styles.modalCancelBtn}
+                onPress={() => setMemoryVisible(false)}
+              >
+                <Text style={styles.modalCancelText}>Close</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.modalSaveBtn}
+                onPress={handleSaveMemory}
+              >
+                <Text style={styles.modalSaveText}>Save</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -638,8 +714,13 @@ const styles = StyleSheet.create({
     fontSize: 11,
     marginTop: 2,
   },
-  autoReadPill: {
+  headerControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
     marginTop: 5,
+  },
+  autoReadPill: {
     paddingHorizontal: 10,
     paddingVertical: 3,
     borderRadius: 12,
@@ -653,6 +734,19 @@ const styles = StyleSheet.create({
   },
   autoReadText: {
     color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  memoryPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 12,
+    backgroundColor: "#172A40",
+    borderWidth: 1,
+    borderColor: "#63E8E1",
+  },
+  memoryPillText: {
+    color: "#63E8E1",
     fontSize: 11,
     fontWeight: "700",
   },
@@ -873,5 +967,70 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 22,
     fontWeight: "bold",
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(4, 10, 18, 0.82)",
+    justifyContent: "center",
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: "#0D2032",
+    borderRadius: 14,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: "#20D9D2",
+  },
+  modalTitle: {
+    color: "#FFFFFF",
+    fontSize: 18,
+    fontWeight: "800",
+  },
+  modalSubtitle: {
+    color: "#91AEBB",
+    fontSize: 12,
+    marginTop: 4,
+    marginBottom: 12,
+  },
+  modalInput: {
+    minHeight: 120,
+    backgroundColor: "#07111F",
+    color: "#EDFAFF",
+    borderRadius: 10,
+    padding: 12,
+    fontSize: 14,
+    textAlignVertical: "top",
+    borderWidth: 1,
+    borderColor: "#284050",
+  },
+  modalStatus: {
+    color: "#63E8E1",
+    fontSize: 12,
+    marginTop: 10,
+  },
+  modalActions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    gap: 10,
+    marginTop: 14,
+  },
+  modalCancelBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+  },
+  modalCancelText: {
+    color: "#91AEBB",
+    fontWeight: "600",
+  },
+  modalSaveBtn: {
+    backgroundColor: "#63E8E1",
+    paddingVertical: 10,
+    paddingHorizontal: 18,
+    borderRadius: 8,
+  },
+  modalSaveText: {
+    color: "#06131E",
+    fontWeight: "800",
   },
 });
