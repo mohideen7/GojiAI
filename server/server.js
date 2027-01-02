@@ -115,7 +115,15 @@ async function extractAndMergeMemory(userId, userMessage, currentNotes) {
 // Main chat route
 app.post("/chat", async (req, res) => {
   try {
-    const { userId, message, history = [] } = req.body;
+    const {
+      userId,
+      message,
+      history = [],
+      pdfText = "",
+      imageBase64 = null,
+      imageMimeType = null,
+    } = req.body;
+
     if (!message || !String(message).trim()) {
       return res.status(400).json({ error: "Message is required" });
     }
@@ -144,6 +152,36 @@ app.post("/chat", async (req, res) => {
           }))
       : [];
 
+    const cleanMessage = String(message).trim();
+    const cleanPdf = String(pdfText || "").trim();
+    const combinedText = cleanPdf
+      ? `${cleanMessage}\n\nAttached PDF text:\n${cleanPdf.slice(0, 12000)}`
+      : cleanMessage;
+
+    const hasImage = Boolean(imageBase64 && String(imageBase64).trim());
+    const mimeType =
+      typeof imageMimeType === "string" && imageMimeType.startsWith("image/")
+        ? imageMimeType
+        : "image/jpeg";
+
+    const currentUserMessage = hasImage
+      ? {
+          role: "user",
+          content: [
+            { type: "text", text: combinedText },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:${mimeType};base64,${String(imageBase64).trim()}`,
+              },
+            },
+          ],
+        }
+      : {
+          role: "user",
+          content: combinedText,
+        };
+
     const response = await fetch(VELONA_URL, {
       method: "POST",
       headers: {
@@ -157,7 +195,7 @@ app.post("/chat", async (req, res) => {
         messages: [
           { role: "system", content: systemContent },
           ...formattedHistory,
-          { role: "user", content: String(message).trim() },
+          currentUserMessage,
         ],
       }),
     });
@@ -176,7 +214,7 @@ app.post("/chat", async (req, res) => {
     if (userId) {
       (async () => {
         try {
-          const merged = await extractAndMergeMemory(userId, String(message), savedNotes);
+          const merged = await extractAndMergeMemory(userId, cleanMessage, savedNotes);
           if (merged && merged !== savedNotes) {
             await supabase
               .from("user_memory")
