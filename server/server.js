@@ -186,75 +186,74 @@ app.post("/chat", async (req, res) => {
 
 // Text-to-Speech (TTS) route: Gemini TTS (main) -> FALLBACK_TTS_* (backup)
 app.post("/tts", async (req, res) => {
-  try {
-    const { text, voice = "nova" } = req.body;
-    const cleanText = String(text || "").trim();
-    if (!cleanText) {
-      return res.status(400).json({ error: "Text is required" });
-    }
+  const { text, voice = "nova" } = req.body || {};
+  const cleanText = String(text || "").trim();
+  if (!cleanText) {
+    return res.status(400).json({ error: "Text is required" });
+  }
 
-    // 1. Main: Gemini TTS
-    const geminiKey = process.env.GEMINI_API_KEY;
-    const geminiModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
-    const geminiVoice = process.env.GEMINI_TTS_VOICE || "Leda";
+  // 1. Main: Gemini TTS
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const geminiModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
+  const geminiVoice = process.env.GEMINI_TTS_VOICE || "Leda";
 
-    if (geminiKey) {
-      try {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiKey}`;
-        const gRes = await fetch(geminiUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `Speak in a bright, cute, youthful, slightly high-pitched cheerful anime-girl voice: ${cleanText}`,
-                  },
-                ],
-              },
-            ],
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: geminiVoice },
+  if (geminiKey) {
+    try {
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
+      const gRes = await fetch(geminiUrl, { method: "POST",headers: {"Content-Type": "application/json","x-goog-api-key": geminiKey,},
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: `Speak in a bright, cute, youthful, slightly high-pitched cheerful anime-girl voice: ${cleanText}`,
                 },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: geminiVoice },
               },
             },
-          }),
-        });
+          },
+        }),
+      });
 
-        if (gRes.ok) {
-          const gData = await gRes.json();
-          const audioPart = gData?.candidates?.[0]?.content?.parts?.find(
-            (p) => p?.inlineData?.data
-          );
+      if (gRes.ok) {
+        const gData = await gRes.json();
+        const audioPart = gData?.candidates?.[0]?.content?.parts?.find(
+          (p) => p?.inlineData?.data
+        );
 
-          if (audioPart?.inlineData?.data) {
-            const audioBuffer = Buffer.from(audioPart.inlineData.data, "base64");
-            res.setHeader("Content-Type", audioPart.inlineData.mimeType || "audio/wav");
-            res.setHeader("X-TTS-Provider", "gemini");
-            return res.send(audioBuffer);
-          }
-        } else {
-          const errText = await gRes.text();
-          console.warn(`Gemini TTS failed (${gRes.status}), switching to backup:`, errText);
+        if (audioPart?.inlineData?.data) {
+          const audioBuffer = Buffer.from(audioPart.inlineData.data, "base64");
+          res.setHeader("Content-Type", audioPart.inlineData.mimeType || "audio/wav");
+          res.setHeader("X-TTS-Provider", "gemini");
+          return res.send(audioBuffer);
         }
-      } catch (gErr) {
-        console.warn("Gemini TTS error, switching to backup:", gErr.message);
+        console.warn("Gemini TTS returned 200 without inline audio data");
+      } else {
+        const errText = await gRes.text();
+        console.warn(`Gemini TTS failed (${gRes.status}), switching to backup:`, errText);
       }
+    } catch (gErr) {
+      console.warn("Gemini TTS threw, switching to backup:", gErr?.message || gErr);
     }
+  }
 
-    // 2. Backup: FALLBACK_TTS_*
-    const ttsUrl = process.env.FALLBACK_TTS_URL;
-    const ttsKey = process.env.FALLBACK_TTS_API_KEY;
-    const ttsModel = process.env.FALLBACK_TTS_MODEL || "tts-1";
+  // 2. Backup: FALLBACK_TTS_*
+  const ttsUrl = process.env.FALLBACK_TTS_URL;
+  const ttsKey = process.env.FALLBACK_TTS_API_KEY;
+  const ttsModel = process.env.FALLBACK_TTS_MODEL || "tts-1";
 
-    if (!ttsUrl || !ttsKey) {
-      return res.status(500).json({ error: "No TTS provider available" });
-    }
+  if (!ttsUrl || !ttsKey) {
+    return res.status(500).json({ error: "No TTS provider available" });
+  }
 
+  try {
     const r = await fetch(ttsUrl, {
       method: "POST",
       headers: {
@@ -270,8 +269,11 @@ app.post("/tts", async (req, res) => {
 
     if (!r.ok) {
       const errText = await r.text();
-      console.error("Backup TTS provider error:", errText);
-      return res.status(r.status).json({ error: "Backup TTS request failed" });
+      console.error("Backup TTS provider error:", r.status, errText);
+      return res.status(r.status).json({
+        error: "Backup TTS request failed",
+        detail: errText.slice(0, 300),
+      });
     }
 
     const contentType = r.headers.get("content-type") || "audio/mpeg";
@@ -280,8 +282,11 @@ app.post("/tts", async (req, res) => {
     res.setHeader("X-TTS-Provider", "fallback");
     return res.send(audioBuffer);
   } catch (err) {
-    console.error("POST /tts error:", err.message);
-    return res.status(500).json({ error: "Server error during TTS" });
+    console.error("POST /tts backup error:", err);
+    return res.status(500).json({
+      error: "Server error during TTS",
+      detail: err?.message || String(err),
+    });
   }
 });
 
