@@ -1,6 +1,8 @@
 const express = require("express");
 const cors = require("cors");
 const dotenv = require("dotenv");
+const multer = require("multer");
+const pdfParseModule = require("pdf-parse");
 const { createClient } = require("@supabase/supabase-js");
 
 dotenv.config();
@@ -21,7 +23,8 @@ const supabase = createClient(
 
 const VELONA_URL = "https://velona.in/v1/chat/completions";
 const VELONA_API_KEY = process.env.VELONA_API_KEY;
-const CHAT_MODEL = process.env.CHAT_MODEL || process.env.VELONA_MODEL || "openai/gpt-4o-mini";
+const CHAT_MODEL =
+  process.env.CHAT_MODEL || process.env.VELONA_MODEL || "openai/gpt-4o-mini";
 
 const SYSTEM_PROMPT = `You are Goji AI, a warm, witty Miku x Gojira AI companion.
 Keep replies concise, natural, and helpful. Use the user's saved memory naturally without explicitly saying "according to my memory database."`;
@@ -34,6 +37,31 @@ const ALLOWED_FALLBACK_VOICES = new Set([
   "daniel",
   "troy",
 ]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+async function extractPdfText(buffer) {
+  if (typeof pdfParseModule === "function") {
+    const parsed = await pdfParseModule(buffer);
+    return (parsed?.text || "").trim();
+  }
+  if (typeof pdfParseModule?.default === "function") {
+    const parsed = await pdfParseModule.default(buffer);
+    return (parsed?.text || "").trim();
+  }
+  if (typeof pdfParseModule?.PDFParse === "function") {
+    const parser = new pdfParseModule.PDFParse({ data: buffer });
+    const result = await parser.getText();
+    if (typeof parser.destroy === "function") {
+      await parser.destroy().catch(() => {});
+    }
+    return (result?.text || "").trim();
+  }
+  throw new Error("Unsupported pdf-parse export");
+}
 
 // Health check
 app.get("/", (_req, res) => {
@@ -231,6 +259,20 @@ app.post("/chat", async (req, res) => {
   }
 });
 
+// PDF upload & text extraction route
+app.post("/upload", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No file uploaded" });
+    }
+    const text = await extractPdfText(req.file.buffer);
+    return res.json({ text });
+  } catch (err) {
+    console.error("POST /upload error:", err);
+    return res.status(500).json({ error: "Failed to parse PDF" });
+  }
+});
+
 // Text-to-Speech (TTS) route: Gemini TTS (main) -> FALLBACK_TTS_* (backup)
 app.post("/tts", async (req, res) => {
   const { text, voice = "autumn" } = req.body || {};
@@ -315,6 +357,7 @@ app.post("/tts", async (req, res) => {
         model: ttsModel,
         input: cleanText,
         voice: fallbackVoice,
+        response_format: "wav",
       }),
     });
 
@@ -327,7 +370,7 @@ app.post("/tts", async (req, res) => {
       });
     }
 
-    const contentType = r.headers.get("content-type") || "audio/mpeg";
+    const contentType = r.headers.get("content-type") || "audio/wav";
     const audioBuffer = Buffer.from(await r.arrayBuffer());
     res.setHeader("Content-Type", contentType);
     res.setHeader("X-TTS-Provider", "fallback");
@@ -338,27 +381,6 @@ app.post("/tts", async (req, res) => {
       error: "Server error during TTS",
       detail: err?.message || String(err),
     });
-  }
-});
-
-const multer = require("multer");
-const pdfParse = require("pdf-parse");
-
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
-});
-
-app.post("/upload", upload.single("file"), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: "No file uploaded" });
-    }
-    const parsed = await pdfParse(req.file.buffer);
-    return res.json({ text: (parsed.text || "").trim() });
-  } catch (err) {
-    console.error("POST /upload error:", err.message);
-    return res.status(500).json({ error: "Failed to parse PDF" });
   }
 });
 
