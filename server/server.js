@@ -341,6 +341,27 @@ app.post("/tts", async (req, res) => {
   }
 });
 
+const multer = require("multer");
+const pdfParse = require("pdf-parse");
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+app.post("/upload", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No file uploaded" });
+    }
+    const parsed = await pdfParse(req.file.buffer);
+    return res.json({ text: (parsed.text || "").trim() });
+  } catch (err) {
+    console.error("POST /upload error:", err.message);
+    return res.status(500).json({ error: "Failed to parse PDF" });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`Goji AI server running on port ${PORT}`);
 });
