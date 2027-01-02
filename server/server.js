@@ -14,12 +14,14 @@ app.use(express.json({ limit: "10mb" }));
 // Supabase setup
 const supabase = createClient(
   process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_KEY
 );
 
 const VELONA_URL = "https://velona.in/v1/chat/completions";
 const VELONA_API_KEY = process.env.VELONA_API_KEY;
-const CHAT_MODEL = process.env.CHAT_MODEL || "openai/gpt-4o-mini";
+const CHAT_MODEL = process.env.CHAT_MODEL || process.env.VELONA_MODEL || "openai/gpt-4o-mini";
 
 const SYSTEM_PROMPT = `You are Goji AI, a warm, witty Miku x Gojira AI companion.
 Keep replies concise, natural, and helpful. Use the user's saved memory naturally without explicitly saying "according to my memory database."`;
@@ -109,7 +111,6 @@ app.post("/chat", async (req, res) => {
       return res.status(400).json({ error: "Message is required" });
     }
 
-    // 1. Load existing memory from Supabase
     let savedNotes = "";
     if (userId) {
       const { data } = await supabase
@@ -120,12 +121,10 @@ app.post("/chat", async (req, res) => {
       savedNotes = data?.notes || "";
     }
 
-    // 2. Build system prompt with saved memory
     const systemContent = savedNotes
       ? `${SYSTEM_PROMPT}\n\nUser memory:\n${savedNotes}`
       : SYSTEM_PROMPT;
 
-    // Format short recent history if provided
     const formattedHistory = Array.isArray(history)
       ? history
           .slice(-8)
@@ -136,7 +135,6 @@ app.post("/chat", async (req, res) => {
           }))
       : [];
 
-    // 3. Call Velona
     const response = await fetch(VELONA_URL, {
       method: "POST",
       headers: {
@@ -166,7 +164,6 @@ app.post("/chat", async (req, res) => {
     const reply = (data?.choices?.[0]?.message?.content || "").trim();
     res.json({ reply });
 
-    // 4. Non-blocking background auto-memory extraction
     if (userId) {
       (async () => {
         try {
@@ -184,6 +181,107 @@ app.post("/chat", async (req, res) => {
   } catch (err) {
     console.error("POST /chat error:", err.message);
     return res.status(500).json({ error: "Server error during chat" });
+  }
+});
+
+// Text-to-Speech (TTS) route: Gemini TTS (main) -> FALLBACK_TTS_* (backup)
+app.post("/tts", async (req, res) => {
+  try {
+    const { text, voice = "nova" } = req.body;
+    const cleanText = String(text || "").trim();
+    if (!cleanText) {
+      return res.status(400).json({ error: "Text is required" });
+    }
+
+    // 1. Main: Gemini TTS
+    const geminiKey = process.env.GEMINI_API_KEY;
+    const geminiModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
+    const geminiVoice = process.env.GEMINI_TTS_VOICE || "Leda";
+
+    if (geminiKey) {
+      try {
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiKey}`;
+        const gRes = await fetch(geminiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `Speak in a bright, cute, youthful, slightly high-pitched cheerful anime-girl voice: ${cleanText}`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: geminiVoice },
+                },
+              },
+            },
+          }),
+        });
+
+        if (gRes.ok) {
+          const gData = await gRes.json();
+          const audioPart = gData?.candidates?.[0]?.content?.parts?.find(
+            (p) => p?.inlineData?.data
+          );
+
+          if (audioPart?.inlineData?.data) {
+            const audioBuffer = Buffer.from(audioPart.inlineData.data, "base64");
+            res.setHeader("Content-Type", audioPart.inlineData.mimeType || "audio/wav");
+            res.setHeader("X-TTS-Provider", "gemini");
+            return res.send(audioBuffer);
+          }
+        } else {
+          const errText = await gRes.text();
+          console.warn(`Gemini TTS failed (${gRes.status}), switching to backup:`, errText);
+        }
+      } catch (gErr) {
+        console.warn("Gemini TTS error, switching to backup:", gErr.message);
+      }
+    }
+
+    // 2. Backup: FALLBACK_TTS_*
+    const ttsUrl = process.env.FALLBACK_TTS_URL;
+    const ttsKey = process.env.FALLBACK_TTS_API_KEY;
+    const ttsModel = process.env.FALLBACK_TTS_MODEL || "tts-1";
+
+    if (!ttsUrl || !ttsKey) {
+      return res.status(500).json({ error: "No TTS provider available" });
+    }
+
+    const r = await fetch(ttsUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ttsKey}`,
+      },
+      body: JSON.stringify({
+        model: ttsModel,
+        input: cleanText,
+        voice,
+      }),
+    });
+
+    if (!r.ok) {
+      const errText = await r.text();
+      console.error("Backup TTS provider error:", errText);
+      return res.status(r.status).json({ error: "Backup TTS request failed" });
+    }
+
+    const contentType = r.headers.get("content-type") || "audio/mpeg";
+    const audioBuffer = Buffer.from(await r.arrayBuffer());
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("X-TTS-Provider", "fallback");
+    return res.send(audioBuffer);
+  } catch (err) {
+    console.error("POST /tts error:", err.message);
+    return res.status(500).json({ error: "Server error during TTS" });
   }
 });
 
