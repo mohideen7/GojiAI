@@ -26,6 +26,15 @@ const CHAT_MODEL = process.env.CHAT_MODEL || process.env.VELONA_MODEL || "openai
 const SYSTEM_PROMPT = `You are Goji AI, a warm, witty Miku x Gojira AI companion.
 Keep replies concise, natural, and helpful. Use the user's saved memory naturally without explicitly saying "according to my memory database."`;
 
+const ALLOWED_FALLBACK_VOICES = new Set([
+  "autumn",
+  "diana",
+  "hannah",
+  "austin",
+  "daniel",
+  "troy",
+]);
+
 // Health check
 app.get("/", (_req, res) => {
   res.json({ status: "ok", app: "Goji AI Backend" });
@@ -186,7 +195,7 @@ app.post("/chat", async (req, res) => {
 
 // Text-to-Speech (TTS) route: Gemini TTS (main) -> FALLBACK_TTS_* (backup)
 app.post("/tts", async (req, res) => {
-  const { text, voice = "nova" } = req.body || {};
+  const { text, voice = "autumn" } = req.body || {};
   const cleanText = String(text || "").trim();
   if (!cleanText) {
     return res.status(400).json({ error: "Text is required" });
@@ -200,15 +209,13 @@ app.post("/tts", async (req, res) => {
   if (geminiKey) {
     try {
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
-      const gRes = await fetch(geminiUrl, { method: "POST",headers: {"Content-Type": "application/json","x-goog-api-key": geminiKey,},
-       body: JSON.stringify({
-          systemInstruction: {
-            parts: [
-              {
-                text: "Speak in a bright, cute, youthful, slightly high-pitched cheerful anime-girl voice. Do not read these instructions.",
-              },
-            ],
-          },
+      const gRes = await fetch(geminiUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": geminiKey,
+        },
+        body: JSON.stringify({
           contents: [
             {
               parts: [{ text: cleanText }],
@@ -251,6 +258,9 @@ app.post("/tts", async (req, res) => {
   const ttsUrl = process.env.FALLBACK_TTS_URL;
   const ttsKey = process.env.FALLBACK_TTS_API_KEY;
   const ttsModel = process.env.FALLBACK_TTS_MODEL || "tts-1";
+  const fallbackVoice = ALLOWED_FALLBACK_VOICES.has(voice)
+    ? voice
+    : process.env.FALLBACK_TTS_VOICE || "autumn";
 
   if (!ttsUrl || !ttsKey) {
     return res.status(500).json({ error: "No TTS provider available" });
@@ -266,7 +276,7 @@ app.post("/tts", async (req, res) => {
       body: JSON.stringify({
         model: ttsModel,
         input: cleanText,
-        voice,
+        voice: fallbackVoice,
       }),
     });
 
