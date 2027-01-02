@@ -201,14 +201,17 @@ app.post("/tts", async (req, res) => {
     try {
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
       const gRes = await fetch(geminiUrl, { method: "POST",headers: {"Content-Type": "application/json","x-goog-api-key": geminiKey,},
-        body: JSON.stringify({
+       body: JSON.stringify({
+          systemInstruction: {
+            parts: [
+              {
+                text: "Speak in a bright, cute, youthful, slightly high-pitched cheerful anime-girl voice. Do not read these instructions.",
+              },
+            ],
+          },
           contents: [
             {
-              parts: [
-                {
-                  text: `Speak in a bright, cute, youthful, slightly high-pitched cheerful anime-girl voice: ${cleanText}`,
-                },
-              ],
+              parts: [{ text: cleanText }],
             },
           ],
           generationConfig: {
