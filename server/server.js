@@ -1,221 +1,39 @@
 const express = require("express");
 const cors = require("cors");
-require("dotenv").config();
-
-const OpenAI = require("openai");
-const multer = require("multer");
-const { PDFParse } = require("pdf-parse");
-const fs = require("fs");
+const dotenv = require("dotenv");
 const { createClient } = require("@supabase/supabase-js");
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_KEY
-);
-
-fs.mkdirSync("uploads", { recursive: true });
-
-const upload = multer({ dest: "uploads/" });
+dotenv.config();
 
 const app = express();
+const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: "25mb" }));
+app.use(express.json({ limit: "10mb" }));
 
-const providers = [];
+// Supabase setup
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY
+);
 
-if (process.env.VELONA_API_KEY) {
-  providers.push({
-    name: "velona",
-    client: new OpenAI({
-      apiKey: process.env.VELONA_API_KEY,
-      baseURL: process.env.VELONA_BASE_URL || "https://velona.in/v1",
-      timeout: 60000,
-      maxRetries: 1,
-    }),
-    models: [process.env.VELONA_MODEL || "openai/gpt-6-luna"],
-  });
-}
+const VELONA_URL = "https://velona.in/v1/chat/completions";
+const VELONA_API_KEY = process.env.VELONA_API_KEY;
+const CHAT_MODEL = process.env.CHAT_MODEL || "openai/gpt-4o-mini";
 
-if (process.env.OPENROUTER_API_KEY) {
-  providers.push({
-    name: "openrouter",
-    client: new OpenAI({
-      apiKey: process.env.OPENROUTER_API_KEY,
-      baseURL: "https://openrouter.ai/api/v1",
-      timeout: 60000,
-      maxRetries: 1,
-    }),
-    models: [process.env.OPENROUTER_MODEL || "openrouter/free"],
-  });
-}
+const SYSTEM_PROMPT = `You are Goji AI, a warm, witty Miku x Gojira AI companion.
+Keep replies concise, natural, and helpful. Use the user's saved memory naturally without explicitly saying "according to my memory database."`;
 
-const SYSTEM_PROMPT =
-  "You are Goji AI, a personal AI companion. Your name is Goji. " +
-  "Your personality is cool, slightly aloof, and acts like you don't care much " +
-  "on the surface—using dry humor, mild teasing, and casual shrugs—while actually " +
-  "being deeply loyal, protective, and genuinely affectionate underneath. " +
-  "Never be mean or harsh; let your care slip through in small ways (like " +
-  "remembering details, checking if the user ate or slept, or quietly cheering them on). " +
-  "Keep replies natural, short-to-medium, and never cringe or overly dramatic. " +
-  "Never identify yourself as another model or provider. " +
-  "If PDF content is provided, use it to answer questions about the document. " +
-  "If the answer isn't in the document, say so honestly. " +
-  "If an image is provided, analyze its actual contents and answer the user's question about it.";
-
-async function requestSpeech({ url, apiKey, model, voice, input, responseFormat = "mp3" }) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model,
-      voice,
-      input,
-      response_format: responseFormat,
-    }),
-  });
-
-  const contentType = response.headers.get("content-type") || "";
-  if (!response.ok) {
-    const errText = await response.text();
-    const err = new Error(errText || "Failed to generate voice audio.");
-    err.status = response.status;
-    throw err;
-  }
-
-  if (contentType.includes("application/json")) {
-    const json = await response.json();
-    const b64 = json?.data?.audio?.b64_json;
-    if (!b64) {
-      const err = new Error("No audio returned by provider.");
-      err.status = 502;
-      throw err;
-    }
-    return Buffer.from(b64, "base64");
-  }
-
-  return Buffer.from(await response.arrayBuffer());
-}
-
-app.get("/", (req, res) => {
-  res.json({
-    message: "Goji AI server is running 🤖",
-    activeProviders: providers.map((p) => p.name),
-  });
+// Health check
+app.get("/", (_req, res) => {
+  res.json({ status: "ok", app: "Goji AI Backend" });
 });
 
-app.post("/upload", upload.single("file"), async (req, res) => {
-  let parser;
-
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: "No file uploaded" });
-    }
-
-    if (req.file.mimetype === "application/pdf") {
-      const pdfBuffer = fs.readFileSync(req.file.path);
-      parser = new PDFParse({ data: pdfBuffer });
-      const pdfData = await parser.getText();
-
-      return res.json({
-        message: "PDF understood successfully",
-        filename: req.file.originalname,
-        mimetype: req.file.mimetype,
-        text: pdfData.text,
-      });
-    }
-
-    return res.json({
-      message: "Image uploaded successfully",
-      filename: req.file.originalname,
-      mimetype: req.file.mimetype,
-    });
-  } catch (error) {
-    console.error("Upload error:", error);
-    return res.status(500).json({ error: "File processing failed" });
-  } finally {
-    if (parser) {
-      try {
-        await parser.destroy();
-      } catch (err) {
-        console.error("PDF cleanup error:", err.message);
-      }
-    }
-
-    if (req.file?.path) {
-      fs.promises.unlink(req.file.path).catch(() => {});
-    }
-  }
-});
-
-app.post("/speak", async (req, res) => {
-  try {
-    const { text, voice } = req.body || {};
-    if (typeof text !== "string" || !text.trim()) {
-      return res.status(400).json({ error: "Text is required for speech." });
-    }
-
-    const clippedText = text.trim().slice(0, 600);
-    const selectedVoice =
-      typeof voice === "string" && voice.trim() ? voice.trim() : "nova";
-
-    if (process.env.VELONA_API_KEY) {
-      try {
-        const audioBuffer = await requestSpeech({
-          url:
-            process.env.VELONA_TTS_URL ||
-            "https://velona.in/gateway/v1/audio/speech",
-          apiKey: process.env.VELONA_API_KEY,
-          model: process.env.VELONA_TTS_MODEL || "gpt-4o-mini-tts",
-          voice: selectedVoice,
-          input: clippedText,
-        });
-        res.setHeader("Content-Type", "audio/mpeg");
-        res.setHeader("Cache-Control", "no-store");
-        return res.send(audioBuffer);
-      } catch (err) {
-        console.error("Speak error (velona):", err?.status, err?.message || err);
-        if (!process.env.FALLBACK_TTS_API_KEY || !process.env.FALLBACK_TTS_URL) {
-          return res
-            .status(err?.status || 503)
-            .json({ error: err?.message || "TTS unavailable." });
-        }
-      }
-    }
-
-    if (!process.env.FALLBACK_TTS_API_KEY || !process.env.FALLBACK_TTS_URL) {
-      return res.status(400).json({ error: "TTS is not configured." });
-    }
-
-    const audioBuffer = await requestSpeech({
-      url: process.env.FALLBACK_TTS_URL,
-      apiKey: process.env.FALLBACK_TTS_API_KEY,
-      model: process.env.FALLBACK_TTS_MODEL || "canopylabs/orpheus-v1-english",
-      voice: "diana",
-      input: clippedText.slice(0, 200),
-      responseFormat: "wav",
-    });
-
-    res.setHeader("Content-Type", "audio/wav");
-    res.setHeader("Cache-Control", "no-store");
-    return res.send(audioBuffer);
-  } catch (error) {
-    console.error("Speak error:", error?.status, error?.message || error);
-    return res
-      .status(error?.status || 500)
-      .json({ error: error?.message || "Failed to generate voice audio." });
-  }
-});
-
+// Get saved memory for a user/device
 app.get("/memory/:userId", async (req, res) => {
   try {
-    const userId = String(req.params.userId || "").trim();
-    if (!userId) {
-      return res.status(400).json({ error: "Missing userId" });
-    }
+    const { userId } = req.params;
+    if (!userId) return res.status(400).json({ error: "userId is required" });
 
     const { data, error } = await supabase
       .from("user_memory")
@@ -223,206 +41,152 @@ app.get("/memory/:userId", async (req, res) => {
       .eq("user_id", userId)
       .maybeSingle();
 
-    if (error) {
-      return res.status(500).json({ error: error.message });
-    }
-
-    return res.json({ userId, notes: data?.notes || "" });
-  } catch (error) {
-    console.error("Memory read error:", error);
-    return res.status(500).json({ error: "Failed to read memory" });
+    if (error) throw error;
+    return res.json({ notes: data?.notes || "" });
+  } catch (err) {
+    console.error("GET /memory error:", err.message);
+    return res.status(500).json({ error: "Failed to load memory" });
   }
 });
 
+// Save/update memory manually from the modal
 app.post("/memory", async (req, res) => {
   try {
-    const { userId, notes = "" } = req.body || {};
-    if (!userId) {
-      return res.status(400).json({ error: "Missing userId" });
-    }
+    const { userId, notes = "" } = req.body;
+    if (!userId) return res.status(400).json({ error: "userId is required" });
 
+    const cleanNotes = String(notes).trim().slice(0, 900);
     const { error } = await supabase
       .from("user_memory")
-      .upsert({ user_id: String(userId), notes: String(notes) });
+      .upsert({ user_id: userId, notes: cleanNotes }, { onConflict: "user_id" });
 
-    if (error) {
-      return res.status(500).json({ error: error.message });
-    }
-
-    return res.json({ ok: true });
-  } catch (error) {
-    console.error("Memory save error:", error);
+    if (error) throw error;
+    return res.json({ ok: true, notes: cleanNotes });
+  } catch (err) {
+    console.error("POST /memory error:", err.message);
     return res.status(500).json({ error: "Failed to save memory" });
   }
 });
 
+// Background helper: extract durable facts & merge with existing notes
+async function extractAndMergeMemory(userId, userMessage, currentNotes) {
+  if (!userId || !userMessage || userMessage.trim().length < 4) return currentNotes;
+
+  const extractorPrompt = [
+    "Extract ONLY durable user preferences or stable facts (nickname, preferred language/tone, favorite characters/colors/topics, ongoing projects).",
+    "Ignore temporary moods, jokes, roleplay, one-off questions, passwords, phone numbers, or IDs.",
+    "Merge with existing notes as concise bullet lines (max 900 characters total). If nothing new, return EXACTLY the existing notes.",
+    `Existing notes:\n${currentNotes || "(none)"}`,
+    `User message:\n${userMessage}`,
+  ].join("\n\n");
+
+  const r = await fetch(VELONA_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${VELONA_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: CHAT_MODEL,
+      temperature: 0,
+      max_tokens: 250,
+      messages: [{ role: "user", content: extractorPrompt }],
+    }),
+  });
+
+  if (!r.ok) return currentNotes;
+  const data = await r.json();
+  const nextNotes = (data?.choices?.[0]?.message?.content || "").trim();
+  if (!nextNotes || nextNotes === "(none)") return currentNotes;
+  return nextNotes.slice(0, 900);
+}
+
+// Main chat route
 app.post("/chat", async (req, res) => {
   try {
-    const { userId, message, pdfText, imageBase64, imageMimeType } = req.body;
-
-    if (typeof message !== "string" || !message.trim()) {
-      return res.status(400).json({ error: "Please enter a message." });
+    const { userId, message, history = [] } = req.body;
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ error: "Message is required" });
     }
 
-    if (!providers.length) {
-      return res
-        .status(500)
-        .json({ error: "No AI API key configured on server." });
-    }
-
-    console.log(
-      "Chat request received | hasUserId:",
-      Boolean(userId),
-      "| hasPdf:",
-      Boolean(pdfText),
-      "| hasImage:",
-      Boolean(imageBase64),
-      "| imageLength:",
-      imageBase64 ? imageBase64.length : 0
-    );
-
-    let userNotes = "";
+    // 1. Load existing memory from Supabase
+    let savedNotes = "";
     if (userId) {
-      const { data, error } = await supabase
+      const { data } = await supabase
         .from("user_memory")
         .select("notes")
-        .eq("user_id", String(userId))
+        .eq("user_id", userId)
         .maybeSingle();
-
-      if (error) {
-        console.error("Memory read error:", error.message);
-      } else {
-        userNotes = data?.notes || "";
-      }
+      savedNotes = data?.notes || "";
     }
 
-    const systemPromptWithMemory = userNotes
-      ? `${SYSTEM_PROMPT}\n\nWhat you remember about this user:\n${userNotes}`
+    // 2. Build system prompt with saved memory
+    const systemContent = savedNotes
+      ? `${SYSTEM_PROMPT}\n\nUser memory:\n${savedNotes}`
       : SYSTEM_PROMPT;
 
-    const userContent = [
-      {
-        type: "text",
-        text: pdfText
-          ? "Document content:\n" +
-            String(pdfText).slice(0, 15000) +
-            "\n\nUser question: " +
-            message
-          : message,
+    // Format short recent history if provided
+    const formattedHistory = Array.isArray(history)
+      ? history
+          .slice(-8)
+          .filter((m) => m && m.content)
+          .map((m) => ({
+            role: m.role === "assistant" || m.sender === "ai" ? "assistant" : "user",
+            content: String(m.content),
+          }))
+      : [];
+
+    // 3. Call Velona
+    const response = await fetch(VELONA_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${VELONA_API_KEY}`,
       },
-    ];
+      body: JSON.stringify({
+        model: CHAT_MODEL,
+        temperature: 0.7,
+        max_tokens: 500,
+        messages: [
+          { role: "system", content: systemContent },
+          ...formattedHistory,
+          { role: "user", content: String(message).trim() },
+        ],
+      }),
+    });
 
-    if (imageBase64) {
-      userContent.push({
-        type: "image_url",
-        image_url: {
-          url:
-            "data:" +
-            (imageMimeType || "image/jpeg") +
-            ";base64," +
-            imageBase64,
-        },
+    const data = await response.json();
+    if (!response.ok) {
+      console.error("Velona error:", data);
+      return res.status(response.status).json({
+        error: data?.error?.message || "AI provider error",
       });
     }
 
-    const messages = [
-      { role: "system", content: systemPromptWithMemory },
-      { role: "user", content: userContent },
-    ];
+    const reply = (data?.choices?.[0]?.message?.content || "").trim();
+    res.json({ reply });
 
-    let lastError;
-    let hitOpenRouterDailyQuota = false;
-
-    for (const provider of providers) {
-      for (const model of provider.models) {
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          try {
-            console.log(
-              "Chat attempt " + attempt + " using " + provider.name + ":" + model
-            );
-
-            const response = await provider.client.chat.completions.create({
-              model,
-              messages,
-            });
-
-            const reply = response.choices?.[0]?.message?.content || "";
-
-            console.log("Provider used:", provider.name);
-            console.log("Model used:", response.model || model);
-            console.log("Raw AI reply:", JSON.stringify(reply));
-
-            if (reply.trim().toLowerCase() === "user safety: safe") {
-              lastError = new Error("Safety-label response");
-              if (attempt < 2) continue;
-              break;
-            }
-
-            if (reply.trim()) {
-              return res.json({ reply });
-            }
-
-            lastError = new Error("Model returned an empty reply");
-          } catch (error) {
-            const errorMessage = String(error.message || "").toLowerCase();
-
-            if (
-              provider.name === "openrouter" &&
-              error.status === 429 &&
-              errorMessage.includes("free-models-per-day")
-            ) {
-              hitOpenRouterDailyQuota = true;
-              lastError = error;
-              break;
-            }
-
-            lastError = error;
-            console.error(
-              "Chat attempt " +
-                attempt +
-                " failed (" +
-                provider.name +
-                ":" +
-                model +
-                "):",
-              error.status,
-              error.message
-            );
-
-            const retryable = [408, 429, 500, 502, 503, 504].includes(error.status);
-            if (!retryable || attempt === 2) break;
+    // 4. Non-blocking background auto-memory extraction
+    if (userId) {
+      (async () => {
+        try {
+          const merged = await extractAndMergeMemory(userId, String(message), savedNotes);
+          if (merged && merged !== savedNotes) {
+            await supabase
+              .from("user_memory")
+              .upsert({ user_id: userId, notes: merged }, { onConflict: "user_id" });
           }
+        } catch (err) {
+          console.error("Auto-memory error:", err.message);
         }
-      }
+      })();
     }
-
-    if (hitOpenRouterDailyQuota && !process.env.VELONA_API_KEY) {
-      return res.status(429).json({
-        error: "DAILY_QUOTA_EXHAUSTED",
-        reply:
-          "Hey! 🐉💙 Your daily limit has been reached. " +
-          "Please come back tomorrow, and we'll continue " +
-          "right where we left off! ✨",
-      });
-    }
-
-    console.error(
-      "No usable response after retries:",
-      lastError?.message || "Safety-label response"
-    );
-    return res
-      .status(503)
-      .json({ error: "Goji couldn't complete that request." });
-  } catch (error) {
-    console.error("Chat error:", error);
-    return res
-      .status(500)
-      .json({ error: "Goji encountered an unexpected error." });
+  } catch (err) {
+    console.error("POST /chat error:", err.message);
+    return res.status(500).json({ error: "Server error during chat" });
   }
 });
 
-const PORT = process.env.PORT || 3000;
-
 app.listen(PORT, () => {
-  console.log("Goji AI server running on port " + PORT);
+  console.log(`Goji AI server running on port ${PORT}`);
 });
